@@ -183,6 +183,21 @@ describe('checking arguments against the step', () => {
     expect(query('Total Stock per Item, highest first')).toContain('"direction": "desc"');
     expect(query('Total Stock per Item, highest first', down)).toBeUndefined();
     expect(query('Sort by Stock ascending', down)).toContain('"asc"');
+    // Totals are ranked by the total, not by the name of the group.
+    const totals = (step: string, column: string) =>
+      problem(
+        'table.query',
+        {
+          source: 'stock.csv',
+          aggregate: { operation: 'sum', column: 'Stock', groupBy: 'Item' },
+          sort: { column, direction: 'desc' },
+        },
+        step,
+        { documents: [csv] },
+      );
+    expect(totals('Total Stock per Item, highest first', 'Item')).toContain('"Stock"');
+    expect(totals('Total Stock per Item, highest first', 'Stock')).toBeUndefined();
+    expect(totals('Total Stock per Item, Item descending', 'Item')).toBeUndefined();
     // No direction means ascending, and a step without an order is left alone.
     expect(query('Lowest Stock first', { column: 'Stock' })).toBeUndefined();
     expect(query('The highest Stock')).toBeUndefined();

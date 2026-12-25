@@ -439,6 +439,18 @@ export function argumentProblem(
           ? `The step asks for the order "${order}". Set sort.direction to it.`
           : `The step asks for an order. Add sort with the column and "direction": "${order}".`,
       );
+    // "Total per team, highest first" ranks the totals, not the names of the teams.
+    const { column, groupBy } = isRecord(args.aggregate) ? args.aggregate : {};
+    if (
+      column &&
+      column !== groupBy &&
+      isRecord(args.sort) &&
+      args.sort.column === groupBy &&
+      /\b(?:highest|largest|biggest|most|lowest|smallest|least)\b/i.test(step)
+    )
+      return doubtful(
+        `The step ranks by ${column}, not by ${groupBy}. Set sort.column to "${column}".`,
+      );
   }
   if (spec.id === 'date.calculate' && typeof args.amount === 'number') {
     const stated = numbers(step);
