@@ -151,10 +151,10 @@ npm run build             # Type-check + production build → dist/
 npm run preview           # Preview the production build
 npx playwright install chromium
 npm run test:integration  # Browser integration tests
-npm run eval              # Score the harness with a real small model (needs a local server)
+npm run eval              # Score the harness with a real small model (needs Chrome or a local server)
 ```
 
-Browser tests use provider fixtures and explicitly mocked native decisions, plus checks that unavailable models cannot trigger hidden workflows. They verify app behavior and API contracts; they do not download Nano or establish live inference quality. [Evals](docs/testing/evals.md) measure how well the harness works with a real small model.
+Browser tests use provider fixtures and explicitly mocked native decisions, plus checks that unavailable models cannot trigger hidden workflows. They verify app behavior and API contracts; they do not download Nano or establish live inference quality. [Evals](docs/testing/evals.md) measure how well the harness works with Gemini Nano in Chrome, or with another small model.
 
 The [GitHub Actions workflow](.github/workflows/deploy.yml) tests and builds pull requests, then deploys successful pushes to `main` to GitHub Pages. Relative assets support repository subpaths.
 

@@ -45,7 +45,7 @@ The app feature-detects `window.LanguageModel` and calls `availability()` with E
 - Replies use up to four recent successful rounds, including bounded source evidence for follow-up questions. Failed and stopped rounds are omitted as pairs. Older turns and reference excerpts are reduced first, while the latest user message is preserved in full. The total input is capped at 18,000 characters; when `measureContextUsage()` and `contextWindow` are available, input is also measured with room reserved for an answer. Requests that cannot fit produce an actionable error instead of silently dropping the beginning of the question. Older history remains visible and saved, but is not all sent to the model.
 - Reply cloning, context measurement, and generation share a 90-second deadline and a 32,000-character output limit. Stop and deadlines release cloned sessions even when an implementation responds slowly to cancellation. Partial responses remain visible with an explanation when generation fails.
 
-Changes to prompts or the runner can be measured with the [evals](testing/evals.md), which run the app against a real small model.
+Changes to prompts or the runner can be measured with the [evals](testing/evals.md), which run the app against Gemini Nano in Chrome or another small model.
 
 This improves routing, arithmetic, and context reliability; it does not make Nano a larger reasoning model. Generated prose and tool choices still require judgment. The session handling follows [Chrome's Prompt API documentation](https://developer.chrome.com/docs/ai/prompt-api).
 
