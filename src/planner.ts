@@ -63,8 +63,10 @@ export function availableTools(input: PlanInput): TaskTool[] {
       case 'memory.forget':
         return requestsMemoryChange(tool.id, request) && loadMemory().entries.length > 0;
       case 'documents.read':
-      case 'documents.search':
         return documents.length > 0 || selectedGroup === 'documents';
+      case 'documents.search':
+        // Rows are found with a table filter. A text search keeps nothing for the next step.
+        return documents.some((doc) => !doc.table) || selectedGroup === 'documents';
       case 'documents.extract':
         return documents.length > 0 || previous.length > 0 || selectedGroup === 'documents';
       case 'table.query':
@@ -338,16 +340,25 @@ function wholeCalculation(plan: Plan, request: string): Plan {
   return { ...plan, steps: [{ do: request.trim(), tool: 'calculator.evaluate' }] };
 }
 
-// "Total per team, highest first" often becomes a step that only says "Total per team". The order
-// then never reaches the table, and the reply claims it anyway.
+// One table call can total and sort. A step that only says "highest total first" would total the
+// totals again, or go to the calculator, so it joins the step before it. "Total per team, highest first" can also become a
+// step that only says "Total per team". The order then never reaches the table, and the reply
+// claims it anyway.
 function withOrder(plan: Plan, request: string): Plan {
+  const steps: PlanStep[] = [];
+  for (const step of plan.steps) {
+    const before = steps.at(-1);
+    const only = sortOrder(step.do)?.words === step.do.trim();
+    if (only && before?.tool === 'table.query' && !sortOrder(before.do))
+      steps[steps.length - 1] = { ...before, do: `${before.do}, ${step.do.trim()}` };
+    else steps.push(step);
+  }
   const order = sortOrder(request);
-  const tables = plan.steps.filter((step) => step.tool === 'table.query');
-  if (!order || !tables.length || tables.some((step) => sortOrder(step.do))) return plan;
-  const last = tables.at(-1)!;
-  const steps = plan.steps.map((step) =>
-    step === last ? { ...step, do: `${step.do}, ${order.words}` } : step,
-  );
+  const tables = steps.filter((step) => step.tool === 'table.query');
+  if (order && tables.length && !tables.some((step) => sortOrder(step.do))) {
+    const last = tables.at(-1)!;
+    steps[steps.indexOf(last)] = { ...last, do: `${last.do}, ${order.words}` };
+  }
   return { ...plan, steps };
 }
 
@@ -355,8 +366,17 @@ function withOrder(plan: Plan, request: string): Plan {
 export function settlePlan(plan: Plan, input: PlanInput): Plan {
   const { request, documents, previous } = input;
   // A question ends the task. If other steps can run, a tool that lacks an input asks for it.
-  const able = plan.steps.filter((step) => step.tool !== ASK);
-  const active = able.some((step) => step.tool !== REPLY) ? { ...plan, steps: able } : plan;
+  // The same step twice in a row, although the message says it once.
+  const once = (text: string) => request.split(text).length === 2;
+  const planned = plan.steps.filter((step, i) => {
+    const before = plan.steps[i - 1];
+    return !(before && before.tool === step.tool && before.do === step.do && once(step.do));
+  });
+  const able = planned.filter((step) => step.tool !== ASK);
+  const active = {
+    ...plan,
+    steps: able.some((step) => step.tool !== REPLY) ? able : planned,
+  };
   const settled = withOrder(
     wholeCalculation(withoutExtras(separateInputs(active, documents), request), request),
     request,

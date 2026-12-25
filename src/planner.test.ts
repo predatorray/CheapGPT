@@ -133,10 +133,32 @@ describe('checking a plan', () => {
     expect(steps('Total Stock per Item, highest first', total)).toEqual([
       'Total Stock per Item, highest first',
     ]);
+    // One call totals and sorts.
+    const only = { do: 'highest total first', tool: 'table.query' };
+    for (const tool of ['table.query', 'calculator.adjust'])
+      expect(steps('Total Stock per Item, highest total first', total, { ...only, tool })).toEqual([
+        'Total Stock per Item, highest total first',
+      ]);
     const sort = { do: 'sort it, highest total first', tool: 'table.query' };
     const request = 'Total Stock per Item, then sort it, highest total first';
     expect(steps(request, total, sort)).toEqual([total.do, sort.do]);
     expect(steps('Total Stock per Item', total)).toEqual([total.do]);
+  });
+  it('runs a step once when the plan lists it twice', () => {
+    const sum = { do: 'Calculate (125 + 75) * 15%', tool: 'calculator.evaluate' };
+    const triple = { do: 'multiply by 3', tool: 'calculator.adjust' };
+    const steps = (request: string) =>
+      settlePlan(plan(sum, triple, triple), input(request)).steps.map((step) => step.do);
+    expect(steps('Calculate (125 + 75) * 15%, then multiply by 3')).toEqual([sum.do, triple.do]);
+    expect(
+      steps('Calculate (125 + 75) * 15%, then multiply by 3, then multiply by 3'),
+    ).toHaveLength(3);
+  });
+  it('offers a text search only for files that are not tables', () => {
+    const offered = (documents: LocalDocument[]) => ids(input('Amounts above 5', { documents }));
+    expect(offered([csv])).not.toContain('documents.search');
+    expect(offered([csv])).toEqual(expect.arrayContaining(['documents.read', 'table.query']));
+    expect(offered([csv, { ...csv, table: undefined }])).toContain('documents.search');
   });
   it('makes no file that nobody asked for', () => {
     const sum = { do: 'What is 45 plus 5.5% tax?', tool: 'calculator.evaluate' };

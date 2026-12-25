@@ -96,6 +96,7 @@ const oneOf = (options: Schema[]): Schema =>
 
 export function narrowArguments(spec: TaskTool, step: string, ground: Grounding): Narrowed {
   let missing: string | undefined;
+  if (spec.id === 'table.query') ground = currentTable(step, ground);
   // Private results never become arguments of a public lookup.
   const usable = spec.network ? ground.results.filter(isPublicResult) : ground.results;
   const fields = resultFields(usable);
@@ -260,6 +261,22 @@ export function narrowArguments(spec: TaskTool, step: string, ground: Grounding)
     // Without it a total has nothing to add up. For a count any column will do.
     props.aggregate.required = ['operation', 'column'];
     props.sort.properties!.column = column;
+    // What the step spells out is not left to choose. Told about a mistake here, Nano mostly gives
+    // the same answer again.
+    const group = columns.find((name) => groupedBy(step, name));
+    if (group) {
+      props.aggregate.properties!.groupBy = { type: 'string', enum: [group] };
+      props.aggregate.required.push('groupBy');
+    }
+    const order = sortOrder(step);
+    if (order) {
+      schema.required.push('sort');
+      props.sort.properties!.direction = { type: 'string', enum: [order.direction] };
+      // "Total per Team, highest first" ranks the totals, not the names of the teams.
+      const ranked = columns.filter((name) => name !== group);
+      if (group && ranked.length && /\b(?:high|larg|big|most|low|small|least)/i.test(order.words))
+        props.sort.properties!.column = { type: 'string', enum: ranked };
+    }
     props.select = { type: 'array', items: column, maxItems: columns.length };
     const limits = digits(step).filter((value) => Number.isInteger(value) && value > 0);
     if (limits.length) props.limit = { type: 'integer', enum: limits };
@@ -298,6 +315,21 @@ const replacedTable = (item: TaskStep, ground: Grounding) =>
       String(later.args.source ?? '').startsWith(`${item.id}.`),
   );
 
+// "Keep amounts above 5, then sort them": the sort goes on with the rows that were kept. Offered
+// the file as well, Nano often sorts all of it again and the reply still speaks of the filter.
+// Only a step with a filter of its own, or a new total after a total, may start over.
+function currentTable(step: string, ground: Grounding): Grounding {
+  const tables = ground.results.filter((item) => item.tool === 'table.query' && /^r/.test(item.id));
+  const last = tables.at(-1);
+  if (!last || ground.documents.some((doc) => step.toLowerCase().includes(doc.name.toLowerCase())))
+    return ground;
+  const continues =
+    Boolean(sortOrder(step)) ||
+    /\b(?:first|top|last)\s+\d+/i.test(step) ||
+    (!last.args.aggregate && !hasFilterValue({ ...ground, text: step }));
+  return continues ? { ...ground, documents: [], results: [last] } : ground;
+}
+
 // The one attached file a step names, as a result the code can receive.
 function namedFile(step: string, ground: Grounding) {
   const named = ground.documents.filter((doc) =>
@@ -330,6 +362,15 @@ function tableRows(ground: Grounding): Json[] {
   ];
   return tables.flatMap((table) => table.rows.flat());
 }
+
+// "by Team" and "per Team", but not "sorted by Team" or "divided by Team".
+const groupedBy = (step: string, column: string) => {
+  const name = column.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const before = step.match(
+    new RegExp(`^(.*?)\\b(?:by|per|each|every)\\s+${name}(?!\\w)`, 'i'),
+  )?.[1];
+  return before !== undefined && !/\b(?:sort|order|rank|divid|multipl)\w*[^,.;]*$/i.test(before);
+};
 
 const mentions = (text: string, format: string) =>
   new RegExp(format === 'ics' ? '\\b(?:ics|calendar)\\b' : `\\b${format}\\b`, 'i').test(text);
@@ -419,28 +460,6 @@ export function argumentProblem(
     if (column ? !args.select.includes(column) : operation === 'count')
       return wrong(
         `select would drop the ${operation} that was just calculated. Leave select out.`,
-      );
-  }
-  if (spec.id === 'table.query') {
-    // Otherwise the reply calls a table "highest first" that is in another order.
-    const order = sortOrder(step)?.direction;
-    const sort = isRecord(args.sort) ? args.sort : undefined;
-    const { column, groupBy } = isRecord(args.aggregate) ? args.aggregate : {};
-    if (order && order !== (sort && (sort.direction ?? 'asc')))
-      return wrong(
-        sort
-          ? `The step asks for the order "${order}". Set sort.direction to it.`
-          : `The step asks for an order. Add sort with the column and "direction": "${order}".`,
-      );
-    // "Total per team, highest first" ranks the totals, not the names of the teams.
-    if (
-      column &&
-      column !== groupBy &&
-      sort?.column === groupBy &&
-      /\b(?:highest|largest|biggest|most|lowest|smallest|least)\b/i.test(step)
-    )
-      return wrong(
-        `The step ranks by ${column}, not by ${groupBy}. Set sort.column to "${column}".`,
       );
   }
   if (spec.id === 'date.calculate' && typeof args.amount === 'number') {

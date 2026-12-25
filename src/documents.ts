@@ -133,7 +133,7 @@ export function queryTable(input: unknown, args: Record<string, Json>): TableDat
   const index = (column: string) => {
     let i = columns.indexOf(column);
     if (i < 0 && aliases.has(column)) i = columns.indexOf(aliases.get(column)!);
-    if (i < 0) throw new Error(`Unknown column: ${column}`);
+    if (i < 0) throw new Error(`Unknown column: ${column}. This table has ${columns.join(', ')}.`);
     return i;
   };
   if (args.filter) {

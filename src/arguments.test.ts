@@ -171,49 +171,64 @@ describe('checking arguments against the step', () => {
     expect(filter(5)).toBeUndefined();
     expect(filter(10)).toContain('not in the request');
   });
-  it('questions a table that is not in the requested order', () => {
-    const query = (step: string, sort?: Json) =>
-      problem(
-        'table.query',
-        { source: 'stock.csv', ...(sort === undefined ? {} : { sort }) },
+  it('goes on with the table of the previous step, not with the whole file again', () => {
+    const table = { table: { columns: ['Item', 'Stock'], rows: [['Tape', '1']] } };
+    const totals = { table: { columns: ['Item', 'sum(Stock)'], rows: [['Tape', 1]] } };
+    const sources = (step: string, ...results: TaskStep[]) =>
+      narrowArguments(tool('table.query'), step, ground(step, { documents: [csv], results })).schema
+        .properties!.source.enum;
+    const filtered = done('r1', 'table.query', table, { source: 'stock.csv', filter: {} });
+    const totalled = done('r1', 'table.query', totals, { source: 'stock.csv', aggregate: {} });
+    for (const step of ['sort by Stock ascending', 'keep the first 2 rows', 'the total Stock'])
+      expect(sources(step, filtered)).toEqual(['r1.table']);
+    expect(sources('Stock descending', totalled)).toEqual(['r1.table']);
+    // These may start over from the file.
+    for (const step of ['rows with Stock above 5', 'sort stock.csv by Item, ascending'])
+      expect(sources(step, filtered)).toEqual(['stock.csv', 'r1.table']);
+    expect(sources('count the rows per Item', totalled)).toEqual(['stock.csv', 'r1.table']);
+    // In a follow-up, "sort it" can mean the file or the earlier table.
+    const earlier = done('p1', 'table.query', table, { source: 'stock.csv' });
+    expect(sources('sort by Stock ascending', earlier)).toEqual(['stock.csv', 'p1.table']);
+  });
+  it('leaves no choice about a grouping or an order that the step spells out', () => {
+    const table = (step: string) => {
+      const { schema } = narrowArguments(
+        tool('table.query'),
         step,
-        { documents: [csv] },
+        ground(step, { documents: [csv] }),
       );
-    const down = { column: 'Stock', direction: 'desc' };
-    expect(query('Total Stock per Item, highest first')).toContain('"direction": "desc"');
-    expect(query('Total Stock per Item, highest first', down)).toBeUndefined();
-    expect(query('Sort by Stock ascending', down)).toContain('"asc"');
+      const { aggregate, sort } = schema.properties!;
+      return {
+        required: schema.required,
+        // A total always names its column.
+        total: aggregate.required,
+        groupBy: aggregate.properties!.groupBy.enum,
+        by: sort.properties!.column.enum,
+        direction: sort.properties!.direction.enum,
+      };
+    };
+    const free = { required: ['source'], total: ['operation', 'column'] };
+    const columns = csv.table!.columns;
+    for (const step of ['Total Stock', 'Total Stock, sorted by Item', 'The most common First name'])
+      expect(table(step)).toMatchObject({ ...free, groupBy: columns, direction: ['asc', 'desc'] });
+    for (const step of ['Total Stock by Item', 'Stock per item', 'the Stock of each Item'])
+      expect(table(step)).toMatchObject({
+        required: ['source'],
+        total: ['operation', 'column', 'groupBy'],
+        groupBy: ['Item'],
+      });
     // Totals are ranked by the total, not by the name of the group.
-    const totals = (step: string, column: string) =>
-      problem(
-        'table.query',
-        {
-          source: 'stock.csv',
-          aggregate: { operation: 'sum', column: 'Stock', groupBy: 'Item' },
-          sort: { column, direction: 'desc' },
-        },
-        step,
-        { documents: [csv] },
-      );
-    expect(totals('Total Stock per Item, highest first', 'Item')).toContain('"Stock"');
-    expect(totals('Total Stock per Item, highest first', 'Stock')).toBeUndefined();
-    expect(totals('Total Stock per Item, Item descending', 'Item')).toBeUndefined();
+    expect(table('Total Stock per Item, highest first')).toMatchObject({
+      required: ['source', 'sort'],
+      direction: ['desc'],
+      by: columns.filter((name) => name !== 'Item'),
+    });
+    expect(table('Total Stock per Item, Item descending').by).toEqual(columns);
+    expect(table('Lowest Stock first')).toMatchObject({ direction: ['asc'], by: columns });
     const prompt = (step: string) =>
       argumentPrompt(tool('table.query'), { type: 'object' }, step, ground(step));
     expect(prompt('Total Stock per Item, highest first')).toContain('"direction":"desc"');
     expect(prompt('Total Stock per Item')).not.toContain('"direction":"desc"');
-    // A total always names its column.
-    const { schema } = narrowArguments(
-      tool('table.query'),
-      'Total Stock per Item',
-      ground('Total Stock per Item', { documents: [csv] }),
-    );
-    expect(schema.properties!.aggregate.required).toEqual(['operation', 'column']);
-    // "First" can also be part of a column's name.
-    expect(query('The most common First name')).toBeUndefined();
-    // No direction means ascending, and a step without an order is left alone.
-    expect(query('Lowest Stock first', { column: 'Stock' })).toBeUndefined();
-    expect(query('The highest Stock')).toBeUndefined();
   });
   it('questions a formula that is only the percentage itself', () => {
     const bill = 'The bill was 48.20. How much is it with 15% tax?';
