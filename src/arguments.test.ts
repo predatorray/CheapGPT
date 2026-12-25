@@ -198,6 +198,19 @@ describe('checking arguments against the step', () => {
     expect(totals('Total Stock per Item, highest first', 'Item')).toContain('"Stock"');
     expect(totals('Total Stock per Item, highest first', 'Stock')).toBeUndefined();
     expect(totals('Total Stock per Item, Item descending', 'Item')).toBeUndefined();
+    const prompt = (step: string) =>
+      argumentPrompt(tool('table.query'), { type: 'object' }, step, ground(step));
+    expect(prompt('Total Stock per Item, highest first')).toContain('"direction":"desc"');
+    expect(prompt('Total Stock per Item')).not.toContain('"direction":"desc"');
+    // A total always names its column.
+    const { schema } = narrowArguments(
+      tool('table.query'),
+      'Total Stock per Item',
+      ground('Total Stock per Item', { documents: [csv] }),
+    );
+    expect(schema.properties!.aggregate.required).toEqual(['operation', 'column']);
+    // "First" can also be part of a column's name.
+    expect(query('The most common First name')).toBeUndefined();
     // No direction means ascending, and a step without an order is left alone.
     expect(query('Lowest Stock first', { column: 'Stock' })).toBeUndefined();
     expect(query('The highest Stock')).toBeUndefined();

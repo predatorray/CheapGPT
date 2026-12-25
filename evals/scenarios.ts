@@ -271,6 +271,14 @@ export const scenarios: Scenario[] = [
     check: (o) => [file(o, '.csv', /"C","150"[\s\S]*"A","20"[\s\S]*"B","4"/)],
   },
   {
+    // The planner shortens the first message to "Total Amount by Team", which loses the order.
+    id: 'rank-totals',
+    set: 'tasks',
+    messages: ['Total Amount by Team, highest first', 'Export that table as CSV'],
+    attachment: { name: 'expenses.csv', text: expenses },
+    check: (o) => [file(o, '.csv', /"C","150"[\s\S]*"A","20"[\s\S]*"B","4"/)],
+  },
+  {
     id: 'js-attachment',
     set: 'tasks',
     messages: ['Use JavaScript to count how many words notes.txt has'],

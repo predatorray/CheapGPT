@@ -73,6 +73,20 @@ export function repositories(text: string): string[] {
   const named = text.replace(urlPattern, ' ').match(/(?<![\w./-])[a-z\d][\w-]*\/[\w.-]*\w/gi) || [];
   return unique([...linked, ...named].map((name) => name.replace(/\.git$|\.$/, '')));
 }
+// The order that a text spells out for rows, in its own words: "highest first", not "the first name".
+export function sortOrder(text: string): { direction: 'asc' | 'desc'; words: string } | undefined {
+  const find = (plain: string, ranked: string) =>
+    text.match(
+      new RegExp(
+        `\\b${plain}\\b|\\b(?:${ranked})\\b[^,.;]*?\\bfirst\\b(?!\\s+(?!and\\b|then\\b)\\w)`,
+        'i',
+      ),
+    )?.[0];
+  const down = find('descending', 'highest|largest|biggest|most|newest|latest');
+  if (down) return { direction: 'desc', words: down };
+  const up = find('ascending', 'lowest|smallest|least|oldest|earliest');
+  return up ? { direction: 'asc', words: up } : undefined;
+}
 // "Times 5%" and "5% of it" mean that part. Any other percentage is added or taken off.
 export const takesPart = (text: string) =>
   /(?:\bmultipl\w*(?:\s+\w+)?\s+by|\btimes|[*×])\s*[\d.,]+\s*%|%\s+of\b/i.test(text);

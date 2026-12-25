@@ -126,6 +126,18 @@ describe('checking a plan', () => {
     expect(settled('Add 7 days to 2026-10-30', 'Show the result')).toBe(1);
     expect(settled('Add 7 days to 2026-10-30 and answer in French', 'answer in French')).toBe(2);
   });
+  it('keeps the requested order when the plan shortens the table step', () => {
+    const total = { do: 'Total Stock per Item', tool: 'table.query' };
+    const steps = (request: string, ...planned: (typeof total)[]) =>
+      settlePlan(plan(...planned), input(request)).steps.map((step) => step.do);
+    expect(steps('Total Stock per Item, highest first', total)).toEqual([
+      'Total Stock per Item, highest first',
+    ]);
+    const sort = { do: 'sort it, highest total first', tool: 'table.query' };
+    const request = 'Total Stock per Item, then sort it, highest total first';
+    expect(steps(request, total, sort)).toEqual([total.do, sort.do]);
+    expect(steps('Total Stock per Item', total)).toEqual([total.do]);
+  });
   it('makes no file that nobody asked for', () => {
     const sum = { do: 'What is 45 plus 5.5% tax?', tool: 'calculator.evaluate' };
     const save = { do: 'save as JSON', tool: 'file.export_current' };

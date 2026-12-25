@@ -8,6 +8,7 @@ import {
   matchesFormat,
   numbers,
   percentages,
+  sortOrder,
   takesPart,
   type Grounding,
   type InputFormat,
@@ -256,6 +257,8 @@ export function narrowArguments(spec: TaskTool, step: string, ground: Grounding)
     else delete props.filter;
     props.aggregate.properties!.column = column;
     props.aggregate.properties!.groupBy = column;
+    // Without it a total has nothing to add up. For a count any column will do.
+    props.aggregate.required = ['operation', 'column'];
     props.sort.properties!.column = column;
     props.select = { type: 'array', items: column, maxItems: columns.length };
     const limits = digits(step).filter((value) => Number.isInteger(value) && value > 0);
@@ -326,17 +329,6 @@ function tableRows(ground: Grounding): Json[] {
       .map((field) => field.value as unknown as { rows: Json[][] }),
   ];
   return tables.flatMap((table) => table.rows.flat());
-}
-
-// The order that the step spells out for the rows, if any.
-function sortOrder(step: string): 'asc' | 'desc' | undefined {
-  if (
-    /\bdescending\b|\b(?:highest|largest|biggest|most|newest|latest)\b[^,.;]*\bfirst\b/i.test(step)
-  )
-    return 'desc';
-  if (/\bascending\b|\b(?:lowest|smallest|least|oldest|earliest)\b[^,.;]*\bfirst\b/i.test(step))
-    return 'asc';
-  return undefined;
 }
 
 const mentions = (text: string, format: string) =>
@@ -430,25 +422,24 @@ export function argumentProblem(
       );
   }
   if (spec.id === 'table.query') {
-    // Otherwise the reply calls a table "highest first" that is in its original order.
-    const order = sortOrder(step);
-    const direction = isRecord(args.sort) ? (args.sort.direction ?? 'asc') : undefined;
-    if (order && order !== direction)
-      return doubtful(
-        direction
+    // Otherwise the reply calls a table "highest first" that is in another order.
+    const order = sortOrder(step)?.direction;
+    const sort = isRecord(args.sort) ? args.sort : undefined;
+    const { column, groupBy } = isRecord(args.aggregate) ? args.aggregate : {};
+    if (order && order !== (sort && (sort.direction ?? 'asc')))
+      return wrong(
+        sort
           ? `The step asks for the order "${order}". Set sort.direction to it.`
           : `The step asks for an order. Add sort with the column and "direction": "${order}".`,
       );
     // "Total per team, highest first" ranks the totals, not the names of the teams.
-    const { column, groupBy } = isRecord(args.aggregate) ? args.aggregate : {};
     if (
       column &&
       column !== groupBy &&
-      isRecord(args.sort) &&
-      args.sort.column === groupBy &&
+      sort?.column === groupBy &&
       /\b(?:highest|largest|biggest|most|lowest|smallest|least)\b/i.test(step)
     )
-      return doubtful(
+      return wrong(
         `The step ranks by ${column}, not by ${groupBy}. Set sort.column to "${column}".`,
       );
   }
@@ -597,7 +588,13 @@ export function argumentPrompt(
     : spec.id === 'calculator.evaluate' && percentages(step).length && !takesPart(step)
       ? // "30% of 250" would teach the model to answer "250 with 30% tax" with only the tax.
         { step: 'what is 250 with 30% added', args: { expression: '250*(1+30/100)' } }
-      : spec.example;
+      : spec.id === 'table.query' && sortOrder(step)
+        ? // The rows are ranked by what was totalled, which the plain example cannot show.
+          {
+            step: `${spec.example.step}, highest first`,
+            args: { ...spec.example.args, sort: { column: 'Hours', direction: 'desc' } },
+          }
+        : spec.example;
   return [
     `Fill in the arguments for one tool call. Output only the JSON object.
 Tool: ${spec.id}. ${spec.description}

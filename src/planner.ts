@@ -2,7 +2,7 @@ import type { LocalDocument, TaskStep } from './task-types';
 import type { Message } from './types';
 import { validate, type Schema } from './task-types';
 import { taskTools, type TaskTool } from './task-tools';
-import { digits, instants, numbers, repositories, urls } from './grounding';
+import { digits, instants, numbers, repositories, sortOrder, urls } from './grounding';
 import { loadMemory, requestsMemoryChange } from './memory';
 import { requestsCurrentIp } from './ip';
 
@@ -338,14 +338,27 @@ function wholeCalculation(plan: Plan, request: string): Plan {
   return { ...plan, steps: [{ do: request.trim(), tool: 'calculator.evaluate' }] };
 }
 
+// "Total per team, highest first" often becomes a step that only says "Total per team". The order
+// then never reaches the table, and the reply claims it anyway.
+function withOrder(plan: Plan, request: string): Plan {
+  const order = sortOrder(request);
+  const tables = plan.steps.filter((step) => step.tool === 'table.query');
+  if (!order || !tables.length || tables.some((step) => sortOrder(step.do))) return plan;
+  const last = tables.at(-1)!;
+  const steps = plan.steps.map((step) =>
+    step === last ? { ...step, do: `${step.do}, ${order.words}` } : step,
+  );
+  return { ...plan, steps };
+}
+
 // Corrections that need no second opinion from the model.
 export function settlePlan(plan: Plan, input: PlanInput): Plan {
   const { request, documents, previous } = input;
   // A question ends the task. If other steps can run, a tool that lacks an input asks for it.
   const able = plan.steps.filter((step) => step.tool !== ASK);
   const active = able.some((step) => step.tool !== REPLY) ? { ...plan, steps: able } : plan;
-  const settled = wholeCalculation(
-    withoutExtras(separateInputs(active, documents), request),
+  const settled = withOrder(
+    wholeCalculation(withoutExtras(separateInputs(active, documents), request), request),
     request,
   );
   const first = settled.steps.find((step) => step.tool !== REPLY);
