@@ -128,8 +128,11 @@ const numeric = (value: Json): number => {
 };
 export function queryTable(input: unknown, args: Record<string, Json>): TableData {
   let { columns, rows } = tableData(input);
+  // After an aggregate, "Amount" still means the column that was totalled.
+  const aliases = new Map<string, string>();
   const index = (column: string) => {
-    const i = columns.indexOf(column);
+    let i = columns.indexOf(column);
+    if (i < 0 && aliases.has(column)) i = columns.indexOf(aliases.get(column)!);
     if (i < 0) throw new Error(`Unknown column: ${column}`);
     return i;
   };
@@ -179,10 +182,9 @@ export function queryTable(input: unknown, args: Record<string, Json>): TableDat
         throw new Error('Aggregate result exceeds the numeric range.');
       return groupIndex >= 0 ? [group.label, result] : [result];
     });
-    columns = [
-      ...(a.groupBy ? [a.groupBy] : []),
-      `${a.operation}${a.column ? `(${a.column})` : ''}`,
-    ];
+    const aggregated = `${a.operation}${a.column ? `(${a.column})` : ''}`;
+    columns = [...(a.groupBy ? [a.groupBy] : []), aggregated];
+    if (a.column) aliases.set(a.column, aggregated);
   }
   if (args.sort) {
     const sort = args.sort as { column: string; direction: string };
@@ -204,10 +206,9 @@ export function queryTable(input: unknown, args: Record<string, Json>): TableDat
   if (Array.isArray(args.select)) {
     if (!args.select.length || new Set(args.select).size !== args.select.length)
       throw new Error('Select unique, nonempty columns.');
-    const selected = args.select as string[],
-      indices = selected.map(index);
+    const indices = (args.select as string[]).map(index);
     rows = rows.map((row) => indices.map((i) => row[i]));
-    columns = selected;
+    columns = indices.map((i) => columns[i]);
   }
   return { columns, rows: rows.slice(0, typeof args.limit === 'number' ? args.limit : 2000) };
 }

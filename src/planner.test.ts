@@ -1,0 +1,189 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  availableTools,
+  earlierRounds,
+  lostReplayValues,
+  parsePlan,
+  planGaps,
+  planPrompt,
+  planSchema,
+  type PlanInput,
+  type PlanStep,
+} from './planner';
+import type { Message } from './types';
+import type { LocalDocument, TaskSnapshot } from './task-types';
+
+const input = (request: string, extra: Partial<PlanInput> = {}): PlanInput => ({
+  request,
+  documents: [],
+  previous: [],
+  earlier: [],
+  maxSteps: 7,
+  ...extra,
+});
+const ids = (value: PlanInput) => availableTools(value).map((tool) => tool.id);
+const plan = (...steps: PlanStep[]) => ({ mode: 'independent' as const, steps });
+const csv = {
+  id: 'd1',
+  name: 'stock.csv',
+  text: 'Item,Stock\nTape,1',
+  table: { columns: ['Item', 'Stock'], rows: [['Tape', '1']] },
+} as unknown as LocalDocument;
+afterEach(() => vi.unstubAllGlobals());
+
+describe('tools offered to the plan', () => {
+  it('leaves out tools that could only be refused', () => {
+    const offered = ids(input('Write a haiku'));
+    for (const id of ['conversation.rename', 'memory.save', 'documents.read', 'table.query'])
+      expect(offered).not.toContain(id);
+    expect(offered).toEqual(expect.arrayContaining(['calculator.evaluate', 'web.search']));
+    expect(ids(input('Rename this chat to Trip'))).toContain('conversation.rename');
+    expect(ids(input('Sort it', { documents: [csv] }))).toContain('table.query');
+  });
+  it('keeps a manually selected group in scope, with the tools that finish its work', () => {
+    const offered = ids(input('hello', { selectedGroup: 'weather' }));
+    expect(offered).toEqual(expect.arrayContaining(['weather.forecast', 'calculator.adjust']));
+    expect(offered).not.toContain('web.search');
+  });
+  it('shows no example that uses a tool it does not offer', () => {
+    const value = input('Hello', { selectedGroup: 'weather' });
+    const prompt = planPrompt(value, availableTools(value));
+    expect(prompt).not.toContain('wikipedia.search');
+    expect(prompt.endsWith('Message: "Hello"')).toBe(true);
+  });
+  it('names attached files and their columns, and asks for a mode only in a follow-up', () => {
+    const value = input('Sort it', { documents: [csv] });
+    const prompt = planPrompt(value, availableTools(value));
+    expect(prompt).toContain('- stock.csv (table with columns Item, Stock)');
+    expect(prompt).not.toContain('First choose "mode"');
+    const later = { ...value, earlier: [{ request: 'Hi', steps: [], reply: 'Hello' }] };
+    expect(planPrompt(later, availableTools(later))).toContain('First choose "mode"');
+  });
+  it('shortens a long message from the middle and says so', () => {
+    const value = input(`Summarize this: ${'word '.repeat(2000)} the end`);
+    const prompt = planPrompt(value, []);
+    expect(prompt.length).toBeLessThan(6000);
+    expect(prompt).toContain('[…]');
+    expect(prompt).toContain('the end"');
+  });
+});
+
+describe('checking a plan', () => {
+  const schema = planSchema(['reply', 'calculator.adjust'], 3, false);
+  it('accepts only offered tools and a bounded number of steps', () => {
+    const steps = [{ do: ' double it ', tool: 'calculator.adjust' }];
+    expect(parsePlan(`\`\`\`json\n${JSON.stringify({ steps })}\n\`\`\``, schema)).toEqual(
+      plan({ do: 'double it', tool: 'calculator.adjust' }),
+    );
+    expect(() => parsePlan('{"steps":[{"do":"x","tool":"shell.run"}]}', schema)).toThrow();
+    expect(() => parsePlan(JSON.stringify({ steps: Array(4).fill(steps[0]) }), schema)).toThrow();
+  });
+  it('keeps an operation the user asked for twice', () => {
+    const twice = Array(2).fill({ do: 'double it', tool: 'calculator.adjust' });
+    expect(parsePlan(JSON.stringify({ steps: twice }), schema).steps).toHaveLength(2);
+  });
+  it('notices numbers, links, repositories and commands that reached no step', () => {
+    const gaps = (request: string, step: PlanStep, extra: Partial<PlanInput> = {}) =>
+      planGaps(plan(step), input(request, extra)).join(' ');
+    expect(
+      gaps('Convert 250 USD to CAD, add 12% tax', {
+        do: 'Convert 250 USD to CAD',
+        tool: 'currency.convert',
+      }),
+    ).toContain('12');
+    expect(
+      gaps('Compare a/b and a/c', { do: 'Read the README of a/b', tool: 'github.read_file' }),
+    ).toContain('a/c');
+    expect(gaps('Rename this chat to Trip', { do: 'Trip', tool: 'reply' })).toContain(
+      'conversation.rename',
+    );
+    expect(
+      gaps('Which rows are in stock.csv?', { do: 'x', tool: 'reply' }, { documents: [csv] }),
+    ).toContain('attached file');
+    expect(gaps('Summarize these notes: 3 apples', { do: 'Summarize', tool: 'reply' })).toBe('');
+  });
+  it('never argues with a plan that asks the user something', () => {
+    expect(
+      planGaps(plan({ do: 'Which currency?', tool: 'ask_user' }), input('Convert 100')),
+    ).toEqual([]);
+  });
+  it('rejects a repeat that dropped its new value, but not one that replaced the old', () => {
+    const earlier = [{ request: 'Convert 80 USD to CAD', steps: [], reply: '110' }];
+    const replay = (text: string) => ({
+      mode: 'replay' as const,
+      steps: [{ do: text, tool: 'currency.convert' }],
+    });
+    const value = input('Repeat for 120 instead of 80', { earlier });
+    expect(lostReplayValues(replay('Convert 80 USD to CAD'), value)).toEqual([120]);
+    expect(lostReplayValues(replay('Convert 120 USD to CAD'), value)).toEqual([]);
+  });
+});
+
+describe('repeating earlier steps', () => {
+  const steps = [
+    { do: 'Convert 250 USD to CAD', tool: 'currency.convert' },
+    { do: 'add 12% tax', tool: 'calculator.adjust' },
+    { do: 'split between 3 people', tool: 'calculator.adjust' },
+  ];
+  const earlier = [
+    { request: 'Convert 250 USD to CAD, add 12%, split by 3', steps, reply: '128.33' },
+  ];
+  const value = input('I have another bill which is 300 USD. do it again.', { earlier });
+  it('shows them in the form of a plan', () => {
+    expect(planPrompt(value, availableTools(value))).toContain(JSON.stringify(steps));
+  });
+  it('notices when a repeat leaves some of them out', () => {
+    const first = { do: 'Convert 300 USD to CAD', tool: 'currency.convert' };
+    const replay = (...items: PlanStep[]) => ({ mode: 'replay' as const, steps: items });
+    const gap = planGaps(replay(first, steps[1]), value).join(' ');
+    expect(gap).toContain('split between 3 people');
+    expect(gap).not.toContain('add 12% tax');
+    expect(planGaps(replay(first, steps[1], steps[2]), value)).toEqual([]);
+  });
+});
+
+describe('earlier rounds', () => {
+  const user = (content: string): Message => ({ id: content, role: 'user', content });
+  const answer = (content: string, extra: Partial<Message> = {}): Message => ({
+    id: content,
+    role: 'assistant',
+    content,
+    ...extra,
+  });
+  const task = (extra: Partial<TaskSnapshot>): TaskSnapshot => ({
+    goal: 'goal',
+    status: 'complete',
+    steps: [],
+    ...extra,
+  });
+  it('keeps a task reachable after small talk', () => {
+    const rounds = earlierRounds([
+      user('Convert 80 USD to CAD'),
+      answer('110', {
+        task: task({
+          goal: 'Convert 80 USD to CAD',
+          plan: [{ tool: 'currency.convert', purpose: 'Convert' }],
+        }),
+      }),
+      user('Thanks'),
+      answer('Any time'),
+      user('Nice day'),
+      answer('Yes'),
+    ]);
+    expect(rounds.map((round) => round.request)).toEqual(['Convert 80 USD to CAD', 'Nice day']);
+  });
+  it('lets a failed task be tried again, and says that it failed', () => {
+    const [round] = earlierRounds([
+      user('Read x.example'),
+      answer('Could not complete', {
+        error: true,
+        task: task({
+          goal: 'Read x.example',
+          plan: [{ tool: 'website.read', purpose: 'Read' }],
+          note: 'Blocked.',
+        }),
+      } as Partial<Message>),
+    ]);
+    expect(round).toMatchObject({ request: 'Read x.example', reply: 'This failed: Blocked.' });
+  });
+});

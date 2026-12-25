@@ -9,12 +9,11 @@ function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
-// Bound both cloning and inference, including implementations that are slow to honor AbortSignal.
-export async function withSession<T>(
-  base: ModelSession,
+// Bound one piece of work, including implementations that are slow to honor AbortSignal.
+export async function withTimeout<T>(
   parent: AbortSignal,
   milliseconds: number,
-  task: (session: ModelSession, signal: AbortSignal) => Promise<T>,
+  task: (signal: AbortSignal) => Promise<T>,
 ): Promise<T> {
   parent.throwIfAborted();
   const timeout = new AbortController();
@@ -26,23 +25,33 @@ export async function withSession<T>(
       ),
     milliseconds,
   );
-  let session: ModelSession | undefined;
   try {
-    const clone = await abortable<ModelSession>(
-      base.clone({ signal }).then((clone) => {
-        if (signal.aborted) {
-          clone.destroy();
-          signal.throwIfAborted();
-        }
-        return clone;
-      }),
-      signal,
-    );
-    session = clone;
-    return await abortable(task(clone, signal), signal);
+    return await abortable(task(signal), signal);
   } finally {
     clearTimeout(timer);
     timeout.abort();
+  }
+}
+
+// Bound both cloning and inference. The clone never outlives its task.
+export async function withSession<T>(
+  base: ModelSession,
+  parent: AbortSignal,
+  milliseconds: number,
+  task: (session: ModelSession, signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  let session: ModelSession | undefined;
+  try {
+    return await withTimeout(parent, milliseconds, async (signal) => {
+      const clone = await base.clone({ signal });
+      if (signal.aborted) {
+        clone.destroy();
+        signal.throwIfAborted();
+      }
+      session = clone;
+      return task(clone, signal);
+    });
+  } finally {
     session?.destroy();
   }
 }

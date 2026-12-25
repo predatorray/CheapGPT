@@ -128,17 +128,18 @@ Production builds use Google Analytics (`G-W6LF4ZBZ4Q`) for site usage; the app 
 
 ```mermaid
 flowchart LR
-    A[Your message] --> B{Simple request?}
-    B -->|Yes| C[Direct tool]
-    B -->|No| D[Choose next action]
-    D --> E[Validate and run tool]
-    E --> F[Structured results]
-    F --> D
-    D -->|Finish or clarify| G[Answer and downloads]
-    C --> G
+    A[Your message] --> B[Plan: steps and tools]
+    B -->|No tool needed| G[Reply and downloads]
+    B -->|Something is missing| Q[Ask you]
+    B --> C[Limit arguments to real values]
+    C --> D[Model fills in the rest]
+    D --> E[Check and run tool]
+    E -->|Problem| D
+    E -->|Next step| C
+    E --> G
 ```
 
-Every Auto tools request uses a bounded model decision → validated call → observation loop with structured result references. Each reply gets its own cloned model session, with bounded context and cancellation.
+The model makes one plan, fills in what is still open in each step, and writes the reply. Code limits its choices to values that exist, checks what can be proven, and runs the tools. Every model question gets its own cloned session, with bounded context and cancellation.
 
 [Read about the small-model harness →](docs/technical-guide.md#a-harness-for-a-small-model)
 
@@ -150,9 +151,10 @@ npm run build             # Type-check + production build → dist/
 npm run preview           # Preview the production build
 npx playwright install chromium
 npm run test:integration  # Browser integration tests
+npm run eval              # Score the harness with a real small model (needs a local server)
 ```
 
-Browser tests use provider fixtures and explicitly mocked native decisions, plus checks that unavailable models cannot trigger hidden workflows. They verify app behavior and API contracts; they do not download Nano or establish live inference quality.
+Browser tests use provider fixtures and explicitly mocked native decisions, plus checks that unavailable models cannot trigger hidden workflows. They verify app behavior and API contracts; they do not download Nano or establish live inference quality. [Evals](docs/testing/evals.md) measure how well the harness works with a real small model.
 
 The [GitHub Actions workflow](.github/workflows/deploy.yml) tests and builds pull requests, then deploys successful pushes to `main` to GitHub Pages. Relative assets support repository subpaths.
 

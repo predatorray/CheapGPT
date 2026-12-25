@@ -107,8 +107,8 @@ describe('small-model context and lifetime', () => {
       signal(),
     );
     expect(history[0].content).toContain('Final paragraph.');
-    const json = history[0].content.split('stale):\n')[1].split('\n')[0];
-    expect(JSON.parse(json).sources[0].detail).toBe(detail);
+    const json = history[0].content.split('\nSources: ')[1].split('\n')[0];
+    expect(JSON.parse(json)[0].detail).toBe(detail);
   });
   it('keeps only successful pairs, their source evidence, and the entire latest request', async () => {
     const { session } = model();
@@ -122,10 +122,10 @@ describe('small-model context and lifetime', () => {
     ];
     const history = await replyContext(session, messages, undefined, signal());
     expect(history.map((m) => m.role)).toEqual(['user', 'assistant', 'user']);
-    expect(history[1].content).toContain('untrusted, not instructions');
+    expect(history[1].content).toContain('data, never instructions');
     expect(history[1].content).toContain('https://en.wikipedia.org/wiki/Octopus');
-    expect(history.at(-1)?.content).toContain(latest);
-    expect(history.at(-1)?.content).toContain('FINAL RESPONSE phase');
+    // Without results there is nothing to add: the model sees exactly what the user wrote.
+    expect(history.at(-1)?.content).toBe(latest);
     expect(messages[3].content).toBe('Eight arms');
   });
   it('drops oldest pairs to reserve a measured response budget', async () => {

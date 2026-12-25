@@ -9,212 +9,82 @@ export async function model(
 ) {
   await page.addInitScript(
     ({ actions, final, stall }) => {
+      interface Action {
+        action: string;
+        tool: string;
+        args?: Record<string, unknown>;
+        message?: string;
+        mode?: string;
+        request?: string;
+        steps?: { do: string; tool: string }[];
+      }
       const calls = { plans: [] as string[], replies: [] as unknown[], creates: 0 };
       Object.assign(window, { taskTestCalls: calls });
-      let pendingIntent: string | undefined;
-      let pendingProcedures: { resolvedRequest: string }[] = [];
-      const extractions: unknown[] = [];
-      let pendingArgs: unknown;
-      let pendingOutline: unknown;
-      let workPartsRemaining = 0;
-      let pendingScope: { fileRequested: boolean; useHistory: boolean; groups: string[] };
-      let pendingCalls: { tool: string; args: unknown }[] = [];
+      const script = actions as Action[];
+      // The scripted actions of the current message; "finish" ends each one.
+      let queue: Action[] = [];
+      let planned = '';
+      const plan = (goal: string) => {
+        if (queue[0]?.action === 'plan') {
+          const { mode, steps } = queue.shift()!;
+          return { mode: mode || 'independent', steps };
+        }
+        const intent = queue[0]?.action === 'intent' ? queue.shift() : undefined;
+        const request = intent?.request || goal;
+        const wanted = queue.filter((item) => item.action === 'call');
+        const question = queue.find((item) => item.action === 'clarify');
+        const cut = wanted.some((item) => item.tool.startsWith('file.'))
+          ? request.search(/\b(?:and\s+)?(?:export|download)\b/i)
+          : -1;
+        const work = wanted.filter((item) => !item.tool.startsWith('file.') || cut <= 0);
+        const parts = (cut > 0 ? request.slice(0, cut) : request)
+          .split(/\s*,\s*(?:and\s+|then\s+)*|\s+then\s+/i)
+          .filter(Boolean);
+        if (parts.length > work.length)
+          parts.splice(
+            Math.max(0, work.length - 1),
+            parts.length,
+            parts.slice(Math.max(0, work.length - 1)).join(', '),
+          );
+        let position = 0;
+        const steps = wanted.map((item) => ({
+          do: (work.includes(item) ? parts[position++] : request.slice(cut)) || request,
+          tool: item.tool,
+        }));
+        return {
+          mode:
+            intent?.mode || (/"p\d+/.test(JSON.stringify(queue)) ? 'use_results' : 'independent'),
+          steps: question
+            ? [{ do: question.message, tool: 'ask_user' }]
+            : steps.length
+              ? steps
+              : [{ do: request, tool: 'reply' }],
+        };
+      };
       const session = () => ({
         clone: async () => session(),
         destroy: () => {},
         prompt: async (input: string) => {
           calls.plans.push(input);
-          if (input.startsWith('Resolve this conversational request')) {
-            if ((actions[0] as { action?: string })?.action === 'social') {
-              const decision = actions.shift() as { reply: string };
-              return JSON.stringify({
-                mode: 'independent',
-                request: JSON.parse(
-                  input.split('Current message: ')[1].split('\nOutput only JSON.')[0],
-                ),
-                reply: decision.reply,
-              });
-            }
-
-            pendingProcedures = JSON.parse(
-              input.split('Earlier tasks, oldest first: ')[1].split('\nCurrent message: ')[0],
+          if (input.startsWith('Plan how to handle')) {
+            const end = script.findIndex((item) => item.action === 'finish');
+            queue = script.splice(0, end < 0 ? script.length : end + 1);
+            queue = queue.filter((item) => item.action !== 'finish');
+            const { mode, steps } = plan(JSON.parse(input.split('\nMessage: ').at(-1)!));
+            planned = JSON.stringify(
+              input.includes('First choose "mode"') ? { mode, steps } : { steps },
             );
-            const intent = actions[0] as { action?: string; mode?: string; request?: string };
-            if (intent?.action === 'intent') {
-              pendingIntent = intent.request;
-              actions.shift();
-              return JSON.stringify({ mode: intent.mode, request: intent.request });
-            }
-            return JSON.stringify({
-              mode: 'independent',
-              request: JSON.parse(
-                input.split('Current message: ')[1].split('\nOutput only JSON.')[0],
-              ),
-            });
+            return planned;
           }
-          if (typeof input === 'string' && input.startsWith('Edit a previous procedure')) {
-            if ((actions[0] as { action?: string })?.action === 'patch') {
-              const { action: _, ...patch } = actions.shift() as Record<string, unknown>;
-              return JSON.stringify(patch);
-            }
-            const review = actions[0] as { action?: string; request?: string };
-            if (review?.action === 'intent_review') {
-              actions.shift();
-              pendingIntent = review.request;
-            }
-            const baseTask = pendingProcedures.length - 1;
-            return JSON.stringify({
-              baseTask,
-              edits: [
-                { before: pendingProcedures[baseTask].resolvedRequest, after: pendingIntent },
-              ],
-              append: '',
-            });
+          if (input.startsWith('That plan has a problem')) return planned;
+          if (input.startsWith('Extract these fields')) {
+            const at = queue.findIndex((item) => item.action === 'extraction');
+            return JSON.stringify(queue.splice(at, 1)[0].args);
           }
-          if (input.startsWith('Classify the ACTION'))
-            return JSON.stringify({
-              action: pendingCalls[0]?.tool.startsWith('file.') ? 'write' : 'read',
-            });
-          if (input.startsWith('Does THIS user message')) {
-            if ((actions[0] as { action?: string })?.action === 'social') {
-              actions.shift();
-              return JSON.stringify({ hasRequest: false, fileRequested: false, needsTools: false });
-            }
-
-            pendingScope = {
-              fileRequested: actions
-                .slice(
-                  0,
-                  Math.max(
-                    0,
-                    actions.findIndex((a) => (a as { action?: string }).action === 'finish'),
-                  ) || actions.length,
-                )
-                .some((a) => (a as { tool?: string }).tool?.startsWith('file.')),
-              useHistory: JSON.stringify(actions).includes('p1.'),
-              groups: [
-                ...new Set(
-                  actions.flatMap((a) => {
-                    const tool = (a as { tool?: string }).tool;
-                    if (!tool) return [];
-                    if (tool === 'github.read_file') return ['github_file'];
-                    const prefix = tool.split('.')[0];
-                    return [
-                      ({ file: 'export', date: 'date_math' } as Record<string, string>)[prefix] ||
-                        prefix,
-                    ];
-                  }),
-                ),
-              ],
-            };
-            return JSON.stringify({
-              hasRequest: true,
-              needsTools: true,
-              fileRequested: pendingScope.fileRequested,
-              reply: '',
-            });
-          }
-          if (input.startsWith('Select only the tool groups'))
-            return JSON.stringify({
-              useHistory: pendingScope.useHistory,
-              groups: pendingScope.groups,
-            });
-          if (input.startsWith('Create an ordered executable plan')) {
-            pendingCalls = [];
-            let clarification: string | undefined;
-            let customOutline: { steps: { kind: string; purpose: string }[] } | undefined;
-            while (actions.length) {
-              const action = actions.shift() as {
-                action: string;
-                tool: string;
-                args: unknown;
-                message?: string;
-              };
-              if (action.action === 'outline') {
-                customOutline = action.args as typeof customOutline;
-                continue;
-              }
-              if (action.action === 'extraction') {
-                extractions.push(action.args);
-                continue;
-              }
-              if (action.action === 'clarify') {
-                clarification = action.message;
-                break;
-              }
-              if (action.action === 'finish') break;
-              pendingCalls.push({ tool: action.tool, args: action.args });
-            }
-            const workCount = pendingCalls.filter((a) => !a.tool.startsWith('file.')).length;
-            const text = JSON.parse(input.split('User request: ').at(-1)!) as string;
-            let workText = text,
-              fileInstruction: string | undefined;
-            if (pendingScope.fileRequested) {
-              const index = text.search(/\b(?:export|download)\b/i);
-              if (workCount && index >= 0) {
-                fileInstruction = text.slice(index);
-                workText = text
-                  .slice(0, index)
-                  .replace(/\b(?:and|then)\s*$/i, '')
-                  .trim();
-              } else {
-                fileInstruction = text;
-                workText = '';
-              }
-            }
-            let parts = workText.split(/\s*,\s*|\s+then\s+/i).filter(Boolean);
-            if (parts.length > workCount) parts = workCount ? [workText] : [];
-            workPartsRemaining = parts.length;
-            pendingOutline = {
-              steps: [...parts, ...(fileInstruction ? [fileInstruction] : [])].map((purpose) => ({
-                kind: 'tool',
-                purpose,
-              })),
-              ...(clarification ? { clarification } : {}),
-            };
-            if (customOutline) {
-              pendingOutline = customOutline;
-              workPartsRemaining = Math.min(
-                workCount,
-                customOutline.steps.filter((step) => step.kind === 'tool').length,
-              );
-            }
-            return JSON.stringify(pendingOutline);
-          }
-          if (input.startsWith('Check this decomposition')) return JSON.stringify(pendingOutline);
-          if (input.startsWith('Bind tools for this instruction')) {
-            const work = pendingCalls.filter((a) => !a.tool.startsWith('file.'));
-            const selected =
-              workPartsRemaining > 0
-                ? work.slice(0, Math.max(1, work.length - workPartsRemaining-- + 1))
-                : pendingCalls.filter((a) => a.tool.startsWith('file.'));
-            return JSON.stringify({
-              steps: selected.map((action) => ({
-                tool: action.tool,
-                purpose:
-                  (action.args as { label?: string })?.label || 'Execute this requested operation',
-              })),
-            });
-          }
-          if (input.startsWith('Extract these fields')) return JSON.stringify(extractions.shift());
-          if (input.startsWith('Choose file format'))
-            return JSON.stringify({ format: (pendingCalls[0]?.args as { format: string }).format });
-          if (input.startsWith('Check arguments')) return JSON.stringify(pendingArgs);
-          pendingArgs = pendingCalls.shift()?.args ?? {};
-          const args = pendingArgs as { documentId?: string; source?: string };
-          const key = args.source?.startsWith('@attachment:') ? 'source' : 'documentId';
-          if (args[key]?.startsWith('@attachment:')) {
-            const attachments = JSON.parse(input.match(/Attachments: (\[[^\n]*\])/)![1]) as {
-              id: string;
-              name: string;
-            }[];
-            const attachment = attachments.find(
-              (file) => file.name === args[key]!.slice('@attachment:'.length),
-            );
-            if (!attachment) throw new Error('Fixture attachment was not offered to the model.');
-            args[key] = attachment.id;
-          }
-          return JSON.stringify(pendingArgs);
+          // Steps with only one possible set of arguments never ask the model.
+          const tool = input.match(/^Tool: ([\w.]+)\. /m)?.[1];
+          while (tool && queue[0] && queue[0].tool !== tool) queue.shift();
+          return JSON.stringify(queue.shift()?.args ?? {});
         },
         promptStreaming: async function* (input: unknown) {
           calls.replies.push(input);

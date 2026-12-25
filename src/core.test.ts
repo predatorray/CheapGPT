@@ -181,7 +181,7 @@ describe('local language model', () => {
     expect(history[0].content).toHaveLength(2000);
     expect(history.at(-1)?.content).toContain('x'.repeat(4000));
     expect(history.reduce((total, m) => total + m.content.length, 0)).toBeLessThanOrEqual(18000);
-    expect(history.at(-1)?.content).toContain('untrusted, not instructions');
+    expect(history.at(-1)?.content).toContain('data, never instructions');
     expect(messages.at(-1)?.content).toHaveLength(4000);
   });
 });

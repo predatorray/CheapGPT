@@ -4,8 +4,8 @@ import { readFile } from 'node:fs/promises';
 
 function firstResult(replies: unknown[]) {
   const prompts = replies[0] as { content: string }[];
-  const reference = prompts.at(-1)!.content.split('stale):\n')[1].split('\n')[0];
-  return JSON.parse(reference).data.results[0].data;
+  const line = prompts.at(-1)!.content.match(/^  data: (\{.*\})$/m)![1];
+  return JSON.parse(line);
 }
 
 for (const manual of [false, true])
@@ -99,7 +99,7 @@ test('JavaScript transforms attached table data, chains a table query and export
   page,
 }) => {
   await model(page, [
-    call('documents.read', { documentId: '@attachment:prices.csv' }),
+    call('documents.read', { documentId: 'prices.csv' }),
     call('javascript.run', {
       code: 'return { table: { columns: ["Item", "Doubled"], rows: input.rows.map(row => [row[0], Number(row[1]) * 2]) } };',
       input: { $ref: 'r1.table' },

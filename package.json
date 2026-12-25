@@ -11,6 +11,7 @@
     "preview": "vite preview --host 0.0.0.0",
     "test": "vitest run",
     "test:integration": "playwright test",
+    "eval": "node evals/run.ts",
     "format": "prettier --write ."
   },
   "dependencies": {

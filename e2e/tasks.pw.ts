@@ -35,7 +35,7 @@ test('exact budget prompt requires model planning, references exact results and 
   await expect(page.getByLabel('Task progress')).toContainText('4/4 steps completed');
   const observed = await calls(page);
   expect(observed.creates).toBe(1);
-  expect(observed.plans).toHaveLength(17);
+  expect(observed.plans).toHaveLength(5);
   expect(observed.replies).toHaveLength(1);
   expect(JSON.stringify(observed.replies)).toContain('128.33');
   const download = page.waitForEvent('download');
@@ -77,7 +77,7 @@ test('different amount, tax and split finish without an unrequested file', async
   expect((observed.replies[0] as { content: string }[]).at(-1)?.content).toContain(
     '"currency":"CAD"',
   );
-  expect(observed.plans).toHaveLength(11);
+  expect(observed.plans).toHaveLength(4);
 });
 
 test('no local model means no hidden currency workflow', async ({ page }) => {
@@ -102,36 +102,13 @@ test('CSV aggregation and follow-up export use saved structured results chosen b
 }) => {
   await model(page, [
     call('table.query', {
-      documentId: 'unused',
+      source: 'expenses.csv',
       aggregate: { operation: 'sum', column: 'Amount', groupBy: 'Team' },
     }),
     finish,
   ]);
   await page.goto('/', { waitUntil: 'domcontentloaded' });
   await attach(page, 'expenses.csv', 'Team,Amount\nA,12\nB,4\nA,8');
-  // The random attachment id is read from the app's metadata prompt by this mock only.
-  await page.evaluate(() => {
-    const factory = window.LanguageModel!;
-    const original = factory.create;
-    factory.create = async (...args) => {
-      const base = await original(...args);
-      const clone = base.clone;
-      base.clone = async (...args) => {
-        const session = await clone(...args);
-        const prompt = session.prompt;
-        session.prompt = async (input, options) => {
-          const text = await prompt(input, options);
-          if (typeof input === 'string' && input.startsWith('Generate arguments')) {
-            const id = input.match(/"id":"([^"]+)","name":"expenses.csv"/)?.[1];
-            return text.replace('unused', id!);
-          }
-          return text;
-        };
-        return session;
-      };
-      return base;
-    };
-  });
   await send(page, 'Sum Amount by Team');
   await expect(page.locator('.task-table')).toContainText('20');
   expect((await calls(page)).replies).toHaveLength(1);
@@ -249,16 +226,6 @@ for (const scenario of [
       ...chain(250, 12, 3),
       finish,
       { action: 'intent', mode: 'replay', request },
-      {
-        action: 'patch',
-        baseTask: 0,
-        edits: [
-          { before: '250 USD', after: `${scenario.amount} USD` },
-          { before: '12% tax', after: `${scenario.tax}% tax` },
-          { before: '3 people', after: `${scenario.people} people` },
-        ],
-        append: scenario.csv ? 'and export as CSV.' : '',
-      },
       ...chain(scenario.amount, scenario.tax, scenario.people),
       ...(scenario.csv
         ? [call('file.export_results', { name: 'repeat', format: 'csv', resultIds: ['r3'] })]
@@ -275,7 +242,10 @@ for (const scenario of [
     await expect(panel).toContainText(`complete · ${scenario.csv ? '4/4' : '3/3'}`);
     await panel.locator('summary').first().click();
     await panel.getByText('Local AI resolved request', { exact: true }).click();
-    await expect(panel).toContainText(request);
+    // The updated steps, so that a later "do it again" starts from them.
+    await expect(panel).toContainText(
+      `Convert ${scenario.amount} USD to CAD, then add ${scenario.tax}% tax`,
+    );
     const observed = await calls(page);
     const lastReply = (observed.replies.at(-1) as { content: string }[])
       .map((message) => message.content)
