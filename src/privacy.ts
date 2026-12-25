@@ -1,10 +1,10 @@
 import type { LocalDocument, TaskCall, TaskStep } from './task-types';
-import { isPublicResult, referenceUsesLocalData, taskTools } from './task-tools';
+import { isPublicResult, findTaskTool, referenceUsesLocalData } from './task-tools';
 import { currencies, isGroundedQuery, numbers, urls } from './grounding';
 import { requestsCurrentIp } from './ip';
 import { requestsRename } from './planner';
 
-const networkTool = (id: string) => Boolean(taskTools.find((tool) => tool.id === id)?.network);
+const networkTool = (id: string) => Boolean(findTaskTool(id)?.network);
 function publicText(steps: TaskStep[]): string {
   return steps
     .filter((step) => step.status === 'done' && isPublicResult(step))

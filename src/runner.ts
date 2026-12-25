@@ -2,7 +2,13 @@ import type { Message, ModelSession, ToolResult } from './types';
 import type { Json, LocalDocument, Schema } from './task-types';
 import type { TaskOutcome, TaskSnapshot, TaskStep } from './task-types';
 import { normalizeArgumentReferences, resolveArgs, validate } from './task-types';
-import { executeTaskTool, referenceUsesLocalData, taskTools, type TaskTool } from './task-tools';
+import {
+  executeTaskTool,
+  findTaskTool,
+  referenceUsesLocalData,
+  taskTools,
+  type TaskTool,
+} from './task-tools';
 import { guardLookup } from './privacy';
 import {
   argumentProblem,
@@ -522,7 +528,7 @@ const numericTools = [
 // Two pairs of tools differ only in whether an earlier result exists. Code knows that for
 // certain, so the plan does not have to get it right.
 function resolveTool(id: string, ground: Grounding, useHistory: boolean): TaskTool {
-  const find = (name: string) => taskTools.find((tool) => tool.id === name)!;
+  const find = (name: string) => findTaskTool(name)!;
   const hasNumber = ground.results.some((step) => {
     const data = step.result?.data;
     return (
