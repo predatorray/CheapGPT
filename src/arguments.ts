@@ -328,6 +328,17 @@ function tableRows(ground: Grounding): Json[] {
   return tables.flatMap((table) => table.rows.flat());
 }
 
+// The order that the step spells out for the rows, if any.
+function sortOrder(step: string): 'asc' | 'desc' | undefined {
+  if (
+    /\bdescending\b|\b(?:highest|largest|biggest|most|newest|latest)\b[^,.;]*\bfirst\b/i.test(step)
+  )
+    return 'desc';
+  if (/\bascending\b|\b(?:lowest|smallest|least|oldest|earliest)\b[^,.;]*\bfirst\b/i.test(step))
+    return 'asc';
+  return undefined;
+}
+
 const mentions = (text: string, format: string) =>
   new RegExp(format === 'ics' ? '\\b(?:ics|calendar)\\b' : `\\b${format}\\b`, 'i').test(text);
 
@@ -416,6 +427,17 @@ export function argumentProblem(
     if (column ? !args.select.includes(column) : operation === 'count')
       return wrong(
         `select would drop the ${operation} that was just calculated. Leave select out.`,
+      );
+  }
+  if (spec.id === 'table.query') {
+    // Otherwise the reply calls a table "highest first" that is in its original order.
+    const order = sortOrder(step);
+    const direction = isRecord(args.sort) ? (args.sort.direction ?? 'asc') : undefined;
+    if (order && order !== direction)
+      return doubtful(
+        direction
+          ? `The step asks for the order "${order}". Set sort.direction to it.`
+          : `The step asks for an order. Add sort with the column and "direction": "${order}".`,
       );
   }
   if (spec.id === 'date.calculate' && typeof args.amount === 'number') {

@@ -74,9 +74,7 @@ test('different amount, tax and split finish without an unrequested file', async
   await expect(page.getByRole('button', { name: /Download/ })).toHaveCount(0);
   const observed = await calls(page);
   expect(JSON.stringify(observed.replies)).toContain('197.31');
-  expect((observed.replies[0] as { content: string }[]).at(-1)?.content).toContain(
-    '"currency":"CAD"',
-  );
+  expect((observed.replies[0] as { content: string }[]).at(-1)?.content).toContain('CAD 197.31');
   expect(observed.plans).toHaveLength(4);
 });
 
@@ -250,10 +248,9 @@ for (const scenario of [
     const lastReply = (observed.replies.at(-1) as { content: string }[])
       .map((message) => message.content)
       .join('\n');
-    expect(lastReply).toContain(
-      String((scenario.amount * 1.375 * (1 + scenario.tax / 100)) / scenario.people),
-    );
-    expect(lastReply).toContain('"currency":"CAD"');
+    const share = (scenario.amount * 1.375 * (1 + scenario.tax / 100)) / scenario.people;
+    expect(lastReply).toContain(String(Number(share.toPrecision(15))));
+    expect(lastReply).toContain(`CAD ${share.toFixed(2)}`);
     expect(lastReply).not.toContain('p1');
     if (scenario.csv) {
       const download = page.waitForEvent('download');

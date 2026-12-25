@@ -238,7 +238,10 @@ test('current-result export binds to the last data table without model-written r
   expect(await readFile((await (await download).path())!, 'utf8')).toBe(
     '"Item","Stock"\r\n"Tape","1"\r\n"Pencils","3"',
   );
-  expect(JSON.stringify((await calls(page)).replies)).toContain('resultIds');
+  // The model hears about the file, but not the ids that link it to its table.
+  const replies = JSON.stringify((await calls(page)).replies);
+  expect(replies).toContain('Prepared **sorted.csv**');
+  expect(replies).not.toContain('resultIds');
 });
 
 test('ordinary email drafting reaches the model as written, without invented email tools', async ({

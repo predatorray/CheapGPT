@@ -122,6 +122,11 @@ describe('small-model context and lifetime', () => {
         ],
       }),
     ).toBe('\n| Team | Total |\n| A | 20 |\n| B | none |');
+    // A CSV file once, as its table.
+    const csv = { columns: ['Item', 'Stock'], rows: [['Tape', '1']] };
+    expect(
+      readable({ documentId: 'd-1', name: 'a.csv', text: 'Item,Stock\nTape,1', table: csv }),
+    ).toBe('\nname: a.csv\ntable: \n  | Item | Stock |\n  | Tape | 1 |');
     expect(readable({ days: [{ date: '2026-11-03', maxC: 14 }], tags: ['a', 'b'] })).toBe(
       '\ndays: \n  - date: 2026-11-03; maxC: 14\ntags: a, b',
     );

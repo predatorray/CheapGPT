@@ -1,12 +1,13 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
 import { model, send, calls, call, finish, attach } from './model-fixture';
 import { readFile } from 'node:fs/promises';
 
-function firstResult(replies: unknown[]) {
-  const prompts = replies[0] as { content: string }[];
-  const line = prompts.at(-1)!.content.match(/^  data: (\{.*\})$/m)![1];
-  return JSON.parse(line);
-}
+// What the sandbox returned, exactly. The model reads the same data as text.
+const firstResult = (page: Page) =>
+  page.evaluate(() => {
+    const [conversation] = JSON.parse(localStorage.getItem('cheapgpt.conversations.v1')!);
+    return conversation.messages.at(-1).task.steps[0].result.data;
+  });
 
 for (const manual of [false, true])
   test(`JavaScript runs in a real worker and supplies its result to the model (manual=${manual})`, async ({
@@ -30,10 +31,13 @@ for (const manual of [false, true])
     }
     await send(page, 'Use JavaScript to count word frequencies in red blue red');
     await expect(page.getByLabel('Task progress')).toContainText('complete');
-    expect(firstResult((await calls(page)).replies)).toEqual({
+    expect(await firstResult(page)).toEqual({
       value: { red: 2, blue: 1 },
       logs: ['Counted 3 words'],
     });
+    const shown = JSON.stringify((await calls(page)).replies);
+    expect(shown).toContain('red: 2; blue: 1');
+    expect(shown).toContain('Counted 3 words');
     expect(external).toEqual([]);
   });
 
@@ -51,7 +55,7 @@ test('sandbox code cannot reach browser APIs, storage, host globals or the netwo
   page.on('request', (request) => requests.push(request.url()));
   await send(page, 'Use JavaScript to inspect which browser APIs are available in the sandbox');
   await expect(page.getByLabel('Task progress')).toContainText('complete');
-  expect(firstResult((await calls(page)).replies).value).toEqual({
+  expect((await firstResult(page)).value).toEqual({
     storage: 'undefined',
     document: 'undefined',
     worker: 'undefined',
@@ -63,7 +67,7 @@ test('sandbox code cannot reach browser APIs, storage, host globals or the netwo
 });
 
 test('infinite JavaScript is interrupted and the app remains responsive', async ({ page }) => {
-  await model(page, [call('javascript.run', { code: 'while (true) {}' }), finish]);
+  await model(page, [call('javascript.run', { code: 'while (true) {} return 1;' }), finish]);
   await page.goto('/', { waitUntil: 'domcontentloaded' });
   await send(page, 'Run an infinite loop in JavaScript to check the execution limit');
   await expect(page.getByLabel('Task progress')).toContainText('1-second execution limit');
@@ -129,7 +133,7 @@ test('JavaScript transforms attached table data, chains a table query and export
 });
 
 test('Stop terminates a live sandbox worker and preserves the stopped task', async ({ page }) => {
-  await model(page, [call('javascript.run', { code: 'while (true) {}' }), finish]);
+  await model(page, [call('javascript.run', { code: 'while (true) {} return 1;' }), finish]);
   await page.goto('/', { waitUntil: 'domcontentloaded' });
   await page
     .getByRole('textbox', { name: 'Message CheapGPT' })

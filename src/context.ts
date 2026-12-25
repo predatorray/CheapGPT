@@ -19,7 +19,9 @@ function boundedData(value: unknown, limit: number): unknown {
 }
 // Fields that steer later steps but tell the reader nothing.
 const isBookkeeping = (key: string, value: unknown) =>
-  ['rowCount', 'inputResultId', 'inputValue', 'latitude', 'longitude'].includes(key) ||
+  ['rowCount', 'inputResultId', 'inputValue', 'documentId', 'latitude', 'longitude'].includes(
+    key,
+  ) ||
   value === null ||
   value === false ||
   value === '' ||
@@ -54,7 +56,11 @@ export function readable(value: unknown, indent = ''): string {
           `\n${indent}| ${(Array.isArray(row) ? row : [row]).map((cell) => readable(cell).replace(/\s+/g, ' ')).join(' | ')} |`,
       )
       .join('');
-  const fields = Object.entries(value).filter(([key, item]) => !isBookkeeping(key, item));
+  // The text of a CSV file says the same as its table.
+  const repeated = (key: string) => key === 'text' && Boolean((value as { table?: unknown }).table);
+  const fields = Object.entries(value).filter(
+    ([key, item]) => !isBookkeeping(key, item) && !repeated(key),
+  );
   if (!fields.length) return 'none';
   if (fields.every(([, item]) => scalar(item)))
     return fields.map(([key, item]) => `${key}: ${readable(item)}`).join('; ');

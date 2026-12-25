@@ -171,6 +171,22 @@ describe('checking arguments against the step', () => {
     expect(filter(5)).toBeUndefined();
     expect(filter(10)).toContain('not in the request');
   });
+  it('questions a table that is not in the requested order', () => {
+    const query = (step: string, sort?: Json) =>
+      problem(
+        'table.query',
+        { source: 'stock.csv', ...(sort === undefined ? {} : { sort }) },
+        step,
+        { documents: [csv] },
+      );
+    const down = { column: 'Stock', direction: 'desc' };
+    expect(query('Total Stock per Item, highest first')).toContain('"direction": "desc"');
+    expect(query('Total Stock per Item, highest first', down)).toBeUndefined();
+    expect(query('Sort by Stock ascending', down)).toContain('"asc"');
+    // No direction means ascending, and a step without an order is left alone.
+    expect(query('Lowest Stock first', { column: 'Stock' })).toBeUndefined();
+    expect(query('The highest Stock')).toBeUndefined();
+  });
   it('questions a formula that is only the percentage itself', () => {
     const bill = 'The bill was 48.20. How much is it with 15% tax?';
     const evaluate = (expression: string, step = bill) =>
