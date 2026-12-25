@@ -231,6 +231,28 @@ export function parsePlan(text: string, schema: Schema): Plan {
   return { mode: plan.mode || 'independent', steps };
 }
 
+// These tools read one thing per call. With fewer steps than things named, the plan would skip some.
+export function separateInputs(plan: Plan, documents: LocalDocument[]): Plan {
+  const named: Record<string, (text: string) => string[]> = {
+    'github.read_file': repositories,
+    'website.read': urls,
+    'documents.read': (text) =>
+      documents.map((doc) => doc.name).filter((name) => text.includes(name)),
+  };
+  let steps = plan.steps;
+  for (const [tool, find] of Object.entries(named)) {
+    const reads = steps.filter((step) => step.tool === tool);
+    const names = [...new Set(reads.flatMap((step) => find(step.do)))];
+    // Enough steps: each one takes the input it names, or the next one that is left.
+    if (reads.length >= names.length) continue;
+    const separate = names.map((name) => ({ do: `read ${name}`, tool }));
+    steps = steps.flatMap((step) =>
+      step === reads[0] ? separate : step.tool === tool ? [] : [step],
+    );
+  }
+  return { ...plan, steps };
+}
+
 // What the plan visibly leaves out of the message. Code cannot judge a plan's meaning, but it can
 // notice that a number, a link, a file or an explicit command never reached any step.
 export function planGaps(plan: Plan, input: PlanInput): string[] {

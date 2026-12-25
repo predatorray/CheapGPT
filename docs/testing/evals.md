@@ -37,3 +37,27 @@ The scenarios are in [`evals/scenarios.ts`](../../evals/scenarios.ts). `readme` 
 `holdout` holds differently worded requests. **Do not adjust prompts or examples to make a holdout scenario pass.** It exists to show whether a change helps in general or only on the scenarios it was written against. When one fails, reproduce the problem with a new scenario in another set and work on that.
 
 A scenario that fails sometimes is worth more attention than its score suggests: read the `--verbose` output and look for a mistake that code could have prevented or noticed.
+
+## Results so far
+
+Measured in December 2026 on a CPU with 4-bit (Q4_0) models. “Before” is the runner that made up to 17 small planning decisions per message; “after” makes one plan and grounds the arguments. These models stand in for Gemini Nano, which was not measured.
+
+| Model and set           | Before | After |
+| ----------------------- | ------ | ----- |
+| Gemma 4 E2B, `readme`   | 5/14   | 13/14 |
+| Gemma 4 E2B, `tasks`    | 3/14   | 14/14 |
+| Gemma 4 E2B, `chat`     | 3/8    | 8/8   |
+| Gemma 4 E2B, `holdout`  | 6/22   | 47/55 |
+| Llama 3.2 3B, `readme`  | 2/14   | 13/14 |
+| Llama 3.2 3B, `holdout` | 1/11   | 6/11  |
+
+Each scenario ran once, except the `holdout` rows of Gemma. Those add up two rounds before and five after; four of the five used slightly earlier versions of the new runner, and the last one passed 11 of 11. With Gemma, a message took 3.5 model calls and 2,053 input tokens on average, down from 6.3 and 4,223.
+
+The new runner was developed with Gemma against the first three sets, so read those rows as a check that nothing broke. The `holdout` rows and everything from Llama are the fairer numbers.
+
+Known weak spots:
+
+- Listing prime numbers with JavaScript failed in four of five rounds with Gemma (`h-js-primes`).
+- Repeating a task with one small change, such as another number of people, failed in three of five (`h-change-people`).
+- Llama sometimes returns the message itself as a clarifying question although nothing is missing.
+- The check for `word-frequency` rejects a correct answer when the words and counts come back as two separate lists. That is the one `readme` miss with Gemma.

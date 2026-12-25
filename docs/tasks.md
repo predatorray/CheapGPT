@@ -65,7 +65,7 @@ The runner executes at most **six tool calls per turn**, with a **three-minute t
 
 A turn has three parts:
 
-1. **One plan** (`src/planner.ts`). Nano lists the steps and picks a tool for each. It sees only tools that could run right now: no file tools without a file, no renaming or memory change that the message did not ask for. `reply` stands for anything Nano writes itself, and `ask_user` for a question about something the message leaves out.
+1. **One plan** (`src/planner.ts`). Nano lists the steps and picks a tool for each. It sees only tools that could run right now: no file tools without a file, no renaming or memory change that the message did not ask for. `reply` stands for anything Nano writes itself, and `ask_user` for a question about something the message leaves out. When the plan names more repositories, links or files than it has steps to read them, each one gets its own step.
 2. **Arguments, step by step** (`src/arguments.ts`, `src/grounding.ts`). Every input that has to come from somewhere is offered as a fixed choice: the numbers, currencies, links, repositories, dates and files in the message, and fields of earlier results. If only one set of arguments is possible, the step runs without asking Nano. If a required value does not exist, Nano asks for it.
 3. **One reply** (`src/context.ts`), written from the results. Steps the plan marked as `reply`, such as “explain it to a child”, become instructions for this reply.
 

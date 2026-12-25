@@ -7,6 +7,7 @@ import {
   planGaps,
   planPrompt,
   planSchema,
+  separateInputs,
   type PlanInput,
   type PlanStep,
 } from './planner';
@@ -81,6 +82,19 @@ describe('checking a plan', () => {
   it('keeps an operation the user asked for twice', () => {
     const twice = Array(2).fill({ do: 'double it', tool: 'calculator.adjust' });
     expect(parsePlan(JSON.stringify({ steps: twice }), schema).steps).toHaveLength(2);
+  });
+  it('makes one step per repository, link or file that a step names', () => {
+    const compare = { do: 'Compare a/b and a/c', tool: 'github.read_file' };
+    const reply = { do: 'which is better?', tool: 'reply' };
+    expect(separateInputs(plan(compare, reply), []).steps).toEqual([
+      { do: 'read a/b', tool: 'github.read_file' },
+      { do: 'read a/c', tool: 'github.read_file' },
+      reply,
+    ]);
+    // Already one step each, even if one of them names both: nothing to add.
+    const enough = plan(compare, { do: 'and the other', tool: 'github.read_file' });
+    expect(separateInputs(enough, []).steps).toEqual(enough.steps);
+    expect(separateInputs(plan({ ...compare, tool: 'reply' }), []).steps).toHaveLength(1);
   });
   it('notices numbers, links, repositories and commands that reached no step', () => {
     const gaps = (request: string, step: PlanStep, extra: Partial<PlanInput> = {}) =>

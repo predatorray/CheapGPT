@@ -21,6 +21,7 @@ import {
   planGaps,
   planPrompt,
   planSchema,
+  separateInputs,
   type Plan,
   type PlanInput,
 } from './planner';
@@ -253,19 +254,17 @@ export async function runTask(options: RunOptions): Promise<TaskOutcome> {
         let plan: Plan | undefined;
         let gaps: string[];
         try {
-          plan = parsePlan(text, schema);
+          plan = separateInputs(parsePlan(text, schema), documents);
           gaps = planGaps(plan, input);
         } catch (error) {
           gaps = [messageOf(error, 'The plan is not valid.')];
         }
         if (!gaps.length) return plan!;
         try {
-          const second = parsePlan(
-            await followUp(
-              `That plan has a problem. ${gaps.join(' ')} Write the whole corrected plan as JSON.`,
-            ),
-            schema,
+          const retry = await followUp(
+            `That plan has a problem. ${gaps.join(' ')} Write the whole corrected plan as JSON.`,
           );
+          const second = separateInputs(parsePlan(retry, schema), documents);
           if (!plan || planGaps(second, input).length < gaps.length) return second;
         } catch (error) {
           signal.throwIfAborted();
