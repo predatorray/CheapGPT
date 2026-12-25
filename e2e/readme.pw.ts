@@ -26,8 +26,7 @@ const scenarios = [
   },
   {
     actions: [
-      call('documents.read', { documentId: '@attachment:notes.txt' }),
-      call('documents.extract', { text: { $ref: 'r1.text' }, fields: ['owner', 'deadline'] }),
+      call('documents.extract', { source: 'notes.txt', fields: ['owner', 'deadline'] }),
       { action: 'extraction', args: { owner: 'Maya', deadline: 'Friday' } },
     ],
     evidence: 'Maya',
@@ -36,7 +35,7 @@ const scenarios = [
   {
     actions: [
       call('table.query', {
-        source: '@attachment:expenses.csv',
+        source: 'expenses.csv',
         sort: { column: 'Amount', direction: 'desc' },
       }),
     ],
@@ -108,15 +107,11 @@ for (const [i, scenario] of scenarios.entries()) {
     await send(page, prompts[i]);
     const observed = await calls(page);
     expect(observed.replies).toHaveLength(1);
-    // Scope selection must see every operation, not just the first tool in a group.
-    const routing = observed.plans.find((prompt) =>
-      prompt.startsWith('Select only the tool groups'),
-    )!;
-    const catalog = JSON.parse(routing.split('Groups: ')[1]);
-    for (const tool of taskTools) {
-      expect(catalog.find((group: { id: string }) => group.id === tool.group).tools).toContainEqual(
-        { id: tool.id, description: tool.description },
-      );
+    // Planning must describe every tool this prompt needs.
+    const planning = observed.plans.find((prompt) => prompt.startsWith('Plan how to handle'))!;
+    for (const action of scenario.actions as { tool?: string }[]) {
+      const tool = taskTools.find(({ id }) => id === action.tool);
+      if (tool) expect(planning).toContain(`- ${tool.id}: ${tool.purpose}`);
     }
     expect(JSON.stringify(observed.replies)).toContain(scenario.evidence);
     if (scenario.actions.length)

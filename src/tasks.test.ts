@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseCsv, csvText, queryTable, readAttachment } from './documents';
-import { executeTaskTool, fileArgumentsSchema, parseInstant, taskTools } from './task-tools';
-import { normalizeCallReferences, resolveArgs, validate, objectSchema } from './task-types';
+import { executeTaskTool, fileArgumentsSchema, parseInstant } from './task-tools';
+import { resolveArgs, validate, objectSchema } from './task-types';
 import type { Json, LocalDocument, TaskSnapshot, TaskStep } from './task-types';
 import type { ModelSession, Message } from './types';
 import { runTask } from './runner';
@@ -23,192 +23,83 @@ const csv: LocalDocument = {
   text: 'Team,Amount\nA,12\nB,4\nA,8',
   table: parseCsv('Team,Amount\nA,12\nB,4\nA,8'),
 };
+interface Action {
+  action?: string;
+  tool?: string;
+  args?: unknown;
+  purpose?: string;
+  message?: string;
+  mode?: string;
+  request?: string;
+  steps?: { do: string; tool: string }[];
+}
+// Answers each kind of harness prompt from a script. Plans are derived from the scripted calls,
+// so a test only spells one out (action: 'plan') when the plan itself is under test.
 function fakeModel(actions: unknown[]) {
-  let pendingIntent: string | undefined;
-  let pendingProcedures: { resolvedRequest: string }[] = [];
-  let pendingArgs: unknown;
-
-  let pendingOutline: unknown;
-  let workPartsRemaining = 0;
-  let pendingScope: { fileRequested: boolean; useHistory: boolean; groups: string[] };
+  const queue = actions as Action[];
+  let planned = '';
+  const plan = (goal: string) => {
+    if (queue[0]?.action === 'plan') {
+      const { mode, steps } = queue.shift()!;
+      return { ...(mode ? { mode } : {}), steps };
+    }
+    const intent = queue[0]?.action === 'intent' ? queue.shift() : undefined;
+    const request = intent?.request || goal;
+    const calls = queue.filter((item) => item.action === 'call');
+    const question = queue.find((item) => item.action === 'clarify');
+    const cut = calls.some((call) => call.tool?.startsWith('file.'))
+      ? request.search(/\b(?:and\s+)?(?:export|download)\b/i)
+      : -1;
+    const parts = (cut > 0 ? request.slice(0, cut) : request)
+      .split(/\s*,\s*(?:and\s+|then\s+)*|\s+then\s+/i)
+      .filter(Boolean);
+    const work = calls.filter((call) => !call.tool?.startsWith('file.') || cut <= 0);
+    if (parts.length > work.length)
+      parts.splice(
+        Math.max(0, work.length - 1),
+        parts.length,
+        parts.slice(work.length - 1).join(', '),
+      );
+    let position = 0;
+    const steps = calls.map((call) => ({
+      do: call.purpose || (work.includes(call) ? parts[position++] : request.slice(cut)) || request,
+      tool: call.tool,
+    }));
+    return {
+      mode:
+        intent?.mode || (/"[$]?p\d+/.test(JSON.stringify(queue)) ? 'use_results' : 'independent'),
+      steps: question
+        ? [{ do: question.message, tool: 'ask_user' }]
+        : steps.length
+          ? steps
+          : [{ do: request, tool: 'reply' }],
+    };
+  };
   const session: ModelSession = {
     clone: vi.fn(),
     destroy: vi.fn(),
     prompt: vi.fn(async (input) => {
-      if (typeof input === 'string' && input.startsWith('Resolve this conversational request')) {
-        if ((actions[0] as { action?: string })?.action === 'social') {
-          const decision = actions.shift() as { reply: string };
-          return JSON.stringify({
-            mode: 'independent',
-            request: JSON.parse(
-              input.split('Current message: ')[1].split('\nOutput only JSON.')[0],
-            ),
-            reply: decision.reply,
-          });
-        }
-
-        pendingProcedures = JSON.parse(
-          input.split('Earlier tasks, oldest first: ')[1].split('\nCurrent message: ')[0],
-        );
-        const intent = actions[0] as { action?: string; mode?: string; request?: string };
-        if (intent?.action === 'intent') {
-          pendingIntent = intent.request;
-          actions.shift();
-          return JSON.stringify({ mode: intent.mode, request: intent.request });
-        }
-        return JSON.stringify({
-          mode: /p\d+/.test(JSON.stringify(actions)) ? 'use_results' : 'independent',
-          request: JSON.parse(input.split('Current message: ')[1].split('\nOutput only JSON.')[0]),
-        });
+      const text = String(input);
+      if (text.startsWith('Plan how to handle')) {
+        const { mode, ...rest } = plan(JSON.parse(text.split('\nMessage: ').at(-1)!));
+        planned = JSON.stringify(text.includes('First choose "mode"') ? { mode, ...rest } : rest);
+        return planned;
       }
-      if (typeof input === 'string' && input.startsWith('Edit a previous procedure')) {
-        if ((actions[0] as { action?: string })?.action === 'patch') {
-          const { action: _, ...patch } = actions.shift() as Record<string, unknown>;
-          return JSON.stringify(patch);
-        }
-        const review = actions[0] as { action?: string; request?: string };
-        if (review?.action === 'intent_review') {
-          actions.shift();
-          pendingIntent = review.request;
-        }
-        const baseTask = pendingProcedures.length - 1;
-        return JSON.stringify({
-          baseTask,
-          edits: [{ before: pendingProcedures[baseTask].resolvedRequest, after: pendingIntent }],
-          append: '',
-        });
-      }
-      if (typeof input === 'string' && input.startsWith('Classify the ACTION'))
-        return JSON.stringify({
-          action: (
-            actions.find((a) => (a as { action?: string }).action === 'call') as { tool?: string }
-          )?.tool?.startsWith('file.')
-            ? 'write'
-            : 'read',
-        });
-      if (typeof input === 'string' && input.startsWith('Does THIS user message')) {
-        if ((actions[0] as { action?: string })?.action === 'social') {
-          actions.shift();
-          return JSON.stringify({ hasRequest: false, fileRequested: false, needsTools: false });
-        }
-
-        pendingScope = {
-          fileRequested:
-            (actions[0] as { fileRequested?: boolean })?.fileRequested ??
-            actions.some((a) => (a as { tool?: string }).tool?.startsWith('file.')),
-          useHistory: JSON.stringify(actions).includes('p1.'),
-          groups: [
-            ...new Set(
-              actions.flatMap(
-                (a) => taskTools.find((t) => t.id === (a as { tool?: string }).tool)?.group || [],
-              ),
-            ),
-          ],
-        };
-        return JSON.stringify({
-          hasRequest: true,
-          needsTools: true,
-          fileRequested: pendingScope.fileRequested,
-          reply: (actions[0] as { triageReply?: string })?.triageReply || '',
-        });
-      }
-      if (typeof input === 'string' && input.startsWith('Select only the tool groups'))
-        return JSON.stringify({ useHistory: pendingScope.useHistory, groups: pendingScope.groups });
-      if (typeof input === 'string' && input.startsWith('Create an ordered executable plan')) {
-        const custom = actions[0] as {
-          action?: string;
-          args?: { steps: { kind: string; purpose: string }[] };
-        };
-        if (custom?.action === 'outline') {
-          actions.shift();
-          pendingOutline = custom.args;
-          workPartsRemaining = actions.filter(
-            (a) =>
-              (a as { action?: string; tool?: string }).action === 'call' &&
-              !(a as { tool: string }).tool.startsWith('file.'),
-          ).length;
-          return JSON.stringify(pendingOutline);
-        }
-
-        const clarification =
-          (actions[0] as { action?: string; message?: string })?.action === 'clarify'
-            ? (actions[0] as { message: string }).message
-            : undefined;
-        const calls = actions.filter((a) => (a as { action?: string }).action === 'call') as {
-          tool: string;
-          purpose?: string;
-          args?: { label?: string };
-        }[];
-        const workCount = calls.filter((a) => !a.tool.startsWith('file.')).length;
-        const text = JSON.parse(input.split('User request: ').at(-1)!) as string;
-        let workText = text,
-          fileInstruction: string | undefined;
-        if (pendingScope.fileRequested) {
-          const index = text.search(/\b(?:export|download)\b/i);
-          if (workCount && index >= 0) {
-            fileInstruction = text.slice(index);
-            workText = text
-              .slice(0, index)
-              .replace(/\b(?:and|then)\s*$/i, '')
-              .trim();
-          } else {
-            fileInstruction = text;
-            workText = '';
-          }
-        }
-        let parts = workText.split(/\s*,\s*|\s+then\s+/i).filter(Boolean);
-        if (parts.length > workCount) parts = workCount ? [workText] : [];
-        workPartsRemaining = parts.length;
-        pendingOutline = {
-          steps: [...parts, ...(fileInstruction ? [fileInstruction] : [])].map((purpose) => ({
-            kind: 'tool',
-            purpose,
-          })),
-          ...(clarification ? { clarification } : {}),
-        };
-        return JSON.stringify(pendingOutline);
-      }
-      if (typeof input === 'string' && input.startsWith('Check this decomposition'))
-        return JSON.stringify(pendingOutline);
-      if (typeof input === 'string' && input.startsWith('Bind tools for this instruction')) {
-        const calls = actions.filter((a) => (a as { action?: string }).action === 'call') as {
-          tool: string;
-          purpose?: string;
-          args?: { label?: string };
-        }[];
-        const work = calls.filter((a) => !a.tool.startsWith('file.'));
-        const selected =
-          workPartsRemaining > 0
-            ? work.slice(0, Math.max(1, work.length - workPartsRemaining-- + 1))
-            : calls.filter((a) => a.tool.startsWith('file.'));
-        return JSON.stringify({
-          steps: selected.map((action) => ({
-            tool: action.tool,
-            purpose: action.purpose || action.args?.label || 'Execute this requested operation',
-          })),
-        });
-      }
-      if (typeof input === 'string' && input.startsWith('Choose file format'))
-        return JSON.stringify({
-          format: (
-            actions.find((a) => (a as { tool?: string }).tool === 'file.create') as {
-              args: { format: string };
-            }
-          ).args.format,
-        });
-      if (typeof input === 'string' && input.startsWith('Extract these fields')) {
-        const response = actions.shift() as { action: string; args: unknown };
-        if (response.action !== 'extraction')
+      if (text.startsWith('That plan has a problem'))
+        return queue[0]?.action === 'plan' ? JSON.stringify(plan('')) : planned;
+      if (text.startsWith('The user asked:'))
+        return queue.find((item) => item.action === 'question')?.message || 'Which one?';
+      if (text.startsWith('Extract these fields')) {
+        const response = queue.shift();
+        if (response?.action !== 'extraction')
           throw new Error('Missing fixture extraction response');
         return JSON.stringify(response.args);
       }
-      if (typeof input === 'string' && input.startsWith('Check arguments'))
-        return JSON.stringify(pendingArgs);
-      let action = actions.shift() as { action?: string; args?: unknown } | undefined;
-      while (action?.action === 'finish' || action?.action === 'deliverable')
-        action = actions.shift() as typeof action;
-      pendingArgs = action?.args ?? action ?? {};
-      return JSON.stringify(pendingArgs);
+      const tool = text.match(/^Tool: ([\w.]+)\. /m)?.[1];
+      // Steps with only one possible set of arguments never ask the model.
+      while (tool && queue[0] && queue[0].tool !== tool) queue.shift();
+      const next = queue.shift();
+      return JSON.stringify(next?.args ?? {});
     }),
     promptStreaming: vi.fn(async function* () {
       yield 'Answer';
@@ -255,15 +146,8 @@ describe('structured chaining', () => {
       },
     );
     expect(outcome.snapshot.status).toBe('complete');
-    const argsCall = vi
-      .mocked(outcome.session.prompt)
-      .mock.calls.find(([input]) =>
-        String(input).startsWith('Generate arguments for ONE IP lookup'),
-      );
-    expect(argsCall?.[1]?.responseConstraint).toMatchObject({
-      properties: { query: { type: 'string', enum: ['current'] } },
-    });
-    expect(String(argsCall?.[0])).toContain('{"query":"current"}');
+    // "current" is the only possible argument, so the model is asked for the plan alone.
+    expect(outcome.snapshot.planningCalls).toBe(1);
     expect(fetch).toHaveBeenCalledExactlyOnceWith('https://ipwho.is/', expect.anything());
     expect(outcome.snapshot.steps[0].result?.data).toMatchObject({ ip: '203.0.113.42' });
   });
@@ -277,14 +161,7 @@ describe('structured chaining', () => {
     );
     expect(outcome.snapshot.status).toBe('partial');
     expect(fetch).not.toHaveBeenCalled();
-    const argsCall = vi
-      .mocked(outcome.session.prompt)
-      .mock.calls.find(([input]) =>
-        String(input).startsWith('Generate arguments for ONE IP lookup'),
-      );
-    expect(argsCall?.[1]?.responseConstraint).not.toMatchObject({
-      properties: { query: { enum: ['current'] } },
-    });
+    expect(outcome.snapshot.steps).toEqual([]);
   });
   it('runs explicit memory saves and updates through the planner with the current request', async () => {
     const values = new Map<string, string>();
@@ -348,7 +225,7 @@ describe('structured chaining', () => {
       { action: 'finish' },
     ]);
     expect(outcome.snapshot.status).toBe('partial');
-    expect(outcome.snapshot.steps[0].error).toContain('explicit current request');
+    expect(outcome.snapshot.steps).toEqual([]);
     expect(loadMemory().entries).toEqual([]);
   });
 
@@ -373,9 +250,7 @@ describe('structured chaining', () => {
       expect(outcome.snapshot.status).toBe('partial');
       expect(outcome.snapshot.steps).toHaveLength(1);
       expect(outcome.snapshot.note).toContain(
-        reference
-          ? 'cannot be sent to a public lookup provider'
-          : 'not attached files or saved memory',
+        reference ? 'args.query must be text' : 'not attached files or saved memory',
       );
       expect(fetch).not.toHaveBeenCalled();
     },
@@ -456,7 +331,7 @@ describe('structured chaining', () => {
       { documents: [document] },
     );
     expect(outcome.snapshot.status).toBe('partial');
-    expect(outcome.snapshot.note).toContain('cannot be sent to a public lookup provider');
+    expect(outcome.snapshot.note).toContain('args.query must be text');
     expect(fetch).not.toHaveBeenCalled();
   });
 
@@ -493,32 +368,6 @@ describe('structured chaining', () => {
       'args.value',
     );
   });
-  it('normalizes only an unambiguous flattened calculator variable without modifying the action', () => {
-    const action = {
-      tool: 'calculator.evaluate',
-      args: { expression: 'amount / 3', variables: [{ name: 'amount', $ref: 'r1.value' }] },
-    };
-    expect(normalizeCallReferences(action).args.variables).toEqual([
-      { name: 'amount', value: { $ref: 'r1.value' } },
-    ]);
-    expect(action.args.variables).toEqual([{ name: 'amount', $ref: 'r1.value' }]);
-    const conflicting = {
-      tool: 'calculator.evaluate',
-      args: { expression: 'amount', variables: [{ name: 'amount', $ref: 'r1.value', value: 100 }] },
-    };
-    expect(normalizeCallReferences(conflicting)).toEqual(conflicting);
-    expect(() => resolveArgs(normalizeCallReferences(conflicting).args, [])).toThrow(
-      'args.variables[0]',
-    );
-  });
-  it('does not normalize reference siblings on another tool', () => {
-    const action = {
-      tool: 'file.create',
-      args: { variables: [{ name: 'amount', $ref: 'r1.value' }] },
-    };
-    expect(normalizeCallReferences(action)).toBe(action);
-    expect(() => resolveArgs(action.args, [])).toThrow('without sibling properties');
-  });
   it('rejects missing, extra, and incorrectly typed parameters', () => {
     const schema = objectSchema({ amount: { type: 'number' } });
     expect(() => validate(schema, { amount: '3' })).toThrow();
@@ -531,10 +380,7 @@ describe('structured chaining', () => {
       {
         action: 'call',
         tool: 'calculator.evaluate',
-        args: {
-          expression: 'amount / 3',
-          variables: [{ name: 'amount', value: { $ref: 'r1.value' } }],
-        },
+        args: { expression: '$r1.value / 3' },
       },
       { action: 'finish' },
     ]);
@@ -552,71 +398,62 @@ describe('structured chaining', () => {
     ]);
     expect(outcome.snapshot.steps).toHaveLength(1);
     expect(outcome.snapshot.steps[0].result?.data).toMatchObject({ value: 7 });
-    const stopped = await task('Compare results', [
-      { action: 'call', tool: 'shell', args: {} },
-      { action: 'call', tool: 'shell', args: {} },
+    const stopped = await task('Calculate something', [
+      { action: 'call', tool: 'calculator.evaluate', args: { expression: 12 } },
+      { action: 'retry', tool: 'calculator.evaluate', args: { expression: 13 } },
+      { action: 'retry', tool: 'calculator.evaluate', args: { expression: '3 + 4' } },
     ]);
     expect(stopped.snapshot.status).toBe('partial');
-    expect(stopped.session.prompt).toHaveBeenCalledTimes(4);
+    expect(stopped.snapshot.note).toContain('{"expression":13}');
+    expect(stopped.session.prompt).toHaveBeenCalledTimes(3);
+    const unknown = await task('Compare results', [{ action: 'call', tool: 'shell', args: {} }]);
+    expect(unknown.snapshot.status).toBe('partial');
+    expect(unknown.session.prompt).toHaveBeenCalledTimes(2);
   });
-  it('completes a flattened-reference chain without consuming the repair budget', async () => {
-    const outcome = await task('Multiply twelve by seven then divide the result by three', [
-      { action: 'call', tool: 'calculator.evaluate', args: { expression: '12 * 7' } },
-      {
-        action: 'call',
-        tool: 'calculator.evaluate',
-        args: { expression: 'amount / 3', variables: [{ name: 'amount', $ref: 'r1.data.value' }] },
-      },
-      { action: 'finish' },
+  it('gives every step its own repair budget', async () => {
+    const outcome = await task('Calculate 12 * 7 then divide by 3', [
+      { action: 'call', tool: 'calculator.evaluate', args: { expression: 12 } },
+      { action: 'retry', tool: 'calculator.evaluate', args: { expression: '12 * 7' } },
+      { action: 'call', tool: 'calculator.adjust', args: { operation: 'divide', operand: 4 } },
+      { action: 'retry', tool: 'calculator.adjust', args: { operation: 'divide', operand: 3 } },
     ]);
-    expect(outcome.snapshot.status).toBe('complete');
+    expect(outcome.snapshot.status, outcome.snapshot.note).toBe('complete');
     expect(outcome.snapshot.steps[1].result?.data).toMatchObject({ value: 28 });
     expect(outcome.snapshot.planningCalls).toBe(
       vi.mocked(outcome.session.prompt).mock.calls.length,
     );
   });
-  it('includes the failed action, argument schema, and nested path in repair feedback', async () => {
-    const outcome = await task('Multiply twelve by seven then divide the result by three', [
-      { action: 'call', tool: 'calculator.evaluate', args: { expression: '12 * 7' } },
-      {
-        action: 'call',
-        tool: 'calculator.evaluate',
-        args: {
-          expression: 'amount / 3',
-          variables: [{ name: 'amount', value: { $ref: 'r1.value', extra: true } }],
-        },
-      },
-      {
-        action: 'retry',
-        tool: 'calculator.evaluate',
-        args: {
-          expression: 'amount / 3',
-          variables: [{ name: 'amount', value: { $ref: 'r1.value' } }],
-        },
-      },
-      { action: 'finish' },
+  it('tells the model why its arguments were rejected, in the same session', async () => {
+    const outcome = await task('Calculate 12 * 7 then divide by 3', [
+      { action: 'call', tool: 'calculator.evaluate', args: { expression: '12 * 6' } },
+      { action: 'retry', tool: 'calculator.evaluate', args: { expression: '12 * 7' } },
+      { action: 'call', tool: 'calculator.adjust', args: { operation: 'divide', operand: 3 } },
     ]);
-    expect(outcome.snapshot.status).toBe('complete');
-    const repairPrompt = vi
+    expect(outcome.snapshot.status, outcome.snapshot.note).toBe('complete');
+    const repair = vi
       .mocked(outcome.session.prompt)
       .mock.calls.map(([input]) => String(input))
-      .find((input) => input.includes('Repair the invalid arguments'))!;
-    expect(repairPrompt).toContain('args.variables[0].value');
-    expect(repairPrompt).toContain('failedAction');
-    expect(repairPrompt).toContain('expectedArgsSchema');
-    expect(outcome.snapshot.steps[1].result?.data).toMatchObject({ value: 28 });
+      .find((input) => input.startsWith('That did not work'))!;
+    expect(repair).toContain('does not use 7 from this step');
+    expect(outcome.snapshot.steps.map((step) => step.status)).toEqual(['done', 'done']);
   });
-  it('detects repeated calls and enforces the call budget', async () => {
+  it('runs a repeated call once and enforces the call budget', async () => {
     const duplicate = { action: 'call', tool: 'calculator.evaluate', args: { expression: '2+2' } };
-    const repeated = await task('Calculate 2+2, then calculate 2+2, then calculate 2+2', [
+    const repeated = await task('Calculate 2+2, then work out 2+2, then calculate 2+2', [
       duplicate,
       duplicate,
       duplicate,
     ]);
     expect(repeated.snapshot.steps).toHaveLength(1);
-    expect(repeated.snapshot.status).toBe('partial');
+    expect(repeated.snapshot.status, repeated.snapshot.note).toBe('complete');
+    const doubled = await task('Calculate 2+2, double it, double it', [
+      duplicate,
+      { action: 'call', tool: 'calculator.adjust', args: { operation: 'multiply', operand: 2 } },
+      { action: 'call', tool: 'calculator.adjust', args: { operation: 'multiply', operand: 2 } },
+    ]);
+    expect(doubled.snapshot.steps.at(-1)?.result?.data).toMatchObject({ value: 16 });
     const bounded = await task(
-      'Compare several calculations',
+      'Calculate 1+1, 2+1, 3+1',
       [1, 2, 3].map((n) => ({
         action: 'call',
         tool: 'calculator.evaluate',
@@ -642,12 +479,11 @@ describe('structured chaining', () => {
     ]);
     expect(outcome.snapshot.status).toBe('partial');
     expect(outcome.snapshot.steps[0].error).toContain('Division by zero');
-    const absent = await task('Export some data', [
-      { action: 'deliverable', fileRequested: true },
-      { action: 'finish' },
-    ]);
-    expect(absent.snapshot.status).toBe('partial');
-    expect(absent.snapshot.note).toContain('valid bounded task plan');
+    // The plan is questioned once; if the model still sees nothing to export, it says so in prose.
+    const absent = await task('Export some data', []);
+    expect(absent.snapshot.steps).toEqual([]);
+    expect(absent.snapshot.conversational).toBe(true);
+    expect(String(vi.mocked(absent.session.prompt).mock.calls[1][0])).toContain('add a file step');
   });
   it('rejects guessed URLs and attachment-derived network arguments', async () => {
     const fetch = vi.fn();
@@ -797,34 +633,24 @@ describe('model-directed work only', () => {
         {
           action: 'call',
           tool: 'calculator.evaluate',
-          args: {
-            expression: 'amount * 1.12 / 3',
-            variables: [{ name: 'amount', value: { $ref: 'r1.convertedAmount' } }],
-            currency: 'CAD',
-          },
+          args: { expression: '$r1.value * 1.12 / 3' },
         },
-        {
-          action: 'call',
-          tool: 'file.create',
-          args: {
-            name: 'budget',
-            format: 'csv',
-            data: { columns: ['Per person CAD'], rows: [[{ $ref: 'r2.roundedValue' }]] },
-          },
-        },
-        { action: 'finish' },
+        { action: 'call', tool: 'file.export_current', args: { name: 'budget', format: 'csv' } },
       ],
     );
-    expect(outcome.snapshot.status).toBe('complete');
+    expect(outcome.snapshot.status, outcome.snapshot.note).toBe('complete');
     expect(outcome.snapshot.planningCalls).toBe(
       vi.mocked(outcome.session.prompt).mock.calls.length,
     );
-    expect(outcome.snapshot.steps[1].args.variables).toEqual([{ name: 'amount', value: 343.75 }]);
+    expect(outcome.snapshot.steps[1].args).toMatchObject({
+      expression: '(343.75) * 1.12 / 3',
+      currency: 'CAD',
+    });
     expect(outcome.snapshot.steps[2].result?.artifact?.content).toContain('"128.33"');
     expect(outcome.answer).toBeUndefined();
   });
   it('resolves numeric expression placeholders and exports selected results without model retyping', async () => {
-    const outcome = await task('Calculate a value, double it and export', [
+    const outcome = await task('Calculate a value, double it and export both, then the last one', [
       {
         action: 'call',
         tool: 'calculator.evaluate',
@@ -850,9 +676,7 @@ describe('model-directed work only', () => {
     const argsCall = vi
       .mocked(outcome.session.prompt)
       .mock.calls.find(
-        ([input]) =>
-          typeof input === 'string' &&
-          input.startsWith('Generate arguments for ONE tool call: file.export_results'),
+        ([input]) => typeof input === 'string' && input.includes('Tool: file.export_results.'),
       );
     expect(JSON.stringify(argsCall?.[1]?.responseConstraint)).toContain('r2');
   });
@@ -963,22 +787,21 @@ describe('model-directed work only', () => {
         (amount * 1.375 * (1 + tax / 100)) / people,
         10,
       );
-      expect(
-        vi
-          .mocked(outcome.session.prompt)
-          .mock.calls.some(([input]) => String(input).includes('Select only the NEXT action')),
-      ).toBe(false);
       const taxArgsCall = vi
         .mocked(outcome.session.prompt)
-        .mock.calls.find(
-          ([input]) =>
-            String(input).startsWith('Generate arguments') &&
-            String(input).toLowerCase().includes(`current step only: add ${tax}% tax`),
+        .mock.calls.find(([input]) =>
+          String(input).endsWith(`Do only this step: "Add ${tax}% tax"`),
         );
       expect(
-        (taxArgsCall?.[1]?.responseConstraint as { properties: { operand: { enum: number[] } } })
-          .properties.operand.enum,
-      ).toEqual([tax]);
+        (
+          taxArgsCall?.[1]?.responseConstraint as {
+            properties: Record<string, { enum: unknown[] }>;
+          }
+        ).properties,
+      ).toMatchObject({
+        operand: { enum: [tax] },
+        operation: { enum: ['add_percent', 'subtract_percent'] },
+      });
       expect(outcome.snapshot.steps.some((s) => s.result?.artifact)).toBe(exportCsv);
     },
   );
@@ -1016,60 +839,47 @@ describe('model-directed work only', () => {
     expect(outcome.useHistory).toBe(false);
     expect(outcome.snapshot.status).toBe('complete');
     expect(outcome.snapshot.steps[0].result?.data).toMatchObject({ value: 5 });
-    expect(JSON.stringify(vi.mocked(outcome.session.prompt).mock.calls)).not.toContain(
+    // Planning may look back at the conversation; carrying out the task may not.
+    expect(JSON.stringify(vi.mocked(outcome.session.prompt).mock.calls.slice(1))).not.toContain(
       'STALE_RESULT',
     );
     expect(JSON.stringify(outcome.context)).not.toContain('STALE_RESULT');
   });
-  it('rejects a decomposition that drops a requested operation before executing tools', async () => {
-    const { base, session } = fakeModel([]);
-    session.prompt = vi.fn(async (input) => {
-      const text = String(input);
-      if (text.startsWith('Does THIS'))
-        return JSON.stringify({ fileRequested: false, needsTools: true });
-      if (text.startsWith('Select only the tool groups'))
-        return JSON.stringify({ useHistory: false, groups: ['calculator'] });
-      if (text.startsWith('Repair this decomposition'))
-        return JSON.stringify({ steps: [{ kind: 'tool', start: 2 }] });
-      if (
-        text.startsWith('Create an ordered') ||
-        text.startsWith('Check this decomposition') ||
-        text.startsWith('Repair this decomposition')
-      )
-        return JSON.stringify({ steps: [{ purpose: 'Calculate 2 + 3' }] });
-      throw new Error('An incomplete decomposition must not reach execution.');
-    });
-    const outcome = await runTask({
-      goal: 'Calculate 2 + 3, then multiply by 7',
-      model: base,
-      documents: [],
-      messages: [],
-      signal: signal(),
-      onUpdate: () => {},
-    });
-    expect(outcome.snapshot.status).toBe('partial');
-    expect(outcome.snapshot.steps).toHaveLength(0);
-    expect(outcome.snapshot.note).toContain('entire request');
-  });
-  it('inherits the currency of referenced numeric results instead of trusting a malformed model currency', async () => {
-    const result = await task('Calculate 4 CAD, then multiply that result by 2', [
+  it('asks once for a corrected plan when a requested value reached no step', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(reply({ base: 'USD', date: '2026-10-30', rates: { CAD: 1.375 } })),
+    );
+    const steps = [{ do: 'Convert 4 USD to CAD', tool: 'currency.convert' }];
+    const outcome = await task('Convert 4 USD to CAD, then multiply by 7', [
+      { action: 'plan', steps },
       {
-        action: 'call',
-        tool: 'calculator.evaluate',
-        args: { expression: '4', currency: 'CAD', label: 'Starting amount' },
+        action: 'plan',
+        steps: [...steps, { do: 'then multiply by 7', tool: 'calculator.adjust' }],
       },
-      {
-        action: 'call',
-        tool: 'calculator.evaluate',
-        args: { expression: '$r1.value * 2', currency: '$r1', label: 'Doubled amount' },
-      },
+      { action: 'call', tool: 'currency.convert', args: { amount: 4, from: 'USD', to: 'CAD' } },
+      { action: 'call', tool: 'calculator.adjust', args: { operation: 'multiply', operand: 7 } },
     ]);
-    expect(result.snapshot.status).toBe('complete');
-    expect(result.snapshot.steps[1].args.currency).toBe('CAD');
+    expect(outcome.snapshot.status, outcome.snapshot.note).toBe('complete');
+    expect(String(vi.mocked(outcome.session.prompt).mock.calls[1][0])).toContain(
+      'No step mentions 7.',
+    );
+    expect(outcome.snapshot.steps[1].result?.data).toMatchObject({ value: 38.5 });
+  });
+  it('inherits the currency of a referenced result', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(reply({ base: 'USD', date: '2026-10-30', rates: { CAD: 1.375 } })),
+    );
+    const result = await task('Convert 4 USD to CAD, then multiply that result by 2', [
+      { action: 'call', tool: 'currency.convert', args: { amount: 4, from: 'USD', to: 'CAD' } },
+      { action: 'call', tool: 'calculator.evaluate', args: { expression: '$r1.value * 2' } },
+    ]);
+    expect(result.snapshot.status, result.snapshot.note).toBe('complete');
     expect(result.snapshot.steps[1].result?.data).toMatchObject({
-      value: 8,
+      value: 11,
       currency: 'CAD',
-      formatted: 'CAD 8.00',
+      formatted: 'CAD 11.00',
     });
   });
   it('rejects invented export result ids instead of fabricating a file', async () => {
@@ -1086,10 +896,15 @@ describe('model-directed work only', () => {
     vi.stubGlobal('fetch', fetch);
     const result = await task(
       'Convert 250 USD to CAD, add 12% tax, split between 3 people and export as CSV.',
-      [{ action: 'deliverable', fileRequested: true }, { action: 'finish' }],
+      [
+        { action: 'plan', steps: [] },
+        { action: 'plan', steps: [] },
+      ],
     );
+    // The reply model is told that no tool ran, instead of code guessing the steps.
     expect(result.snapshot.steps).toHaveLength(0);
-    expect(result.snapshot.status).toBe('partial');
+    expect(result.snapshot.conversational).toBe(true);
+    expect(result.context).toBeUndefined();
     expect(fetch).not.toHaveBeenCalled();
   });
   it('rejects model extraction unsupported by the retrieved text', async () => {
@@ -1322,25 +1137,29 @@ describe('conversational multi-tool integration', () => {
       'fetch',
       vi.fn().mockResolvedValue(reply({ base: 'USD', date: '2026-10-30', rates: { CAD: 1.375 } })),
     );
-    let result = await task(
-      'Convert 250 USD to CAD, add 12% tax, split between 3 people',
-      chain(250, 12, 3),
-    );
-    for (const [message, amount, tax, people] of [
+    const messages: Message[] = [];
+    let message = 'Convert 250 USD to CAD, add 12% tax, split between 3 people';
+    let result = await task(message, chain(250, 12, 3));
+    for (const [next, amount, tax, people] of [
       ['I have another bill which is 300 USD. do it again.', 300, 12, 3],
       ['Make that 480 USD with 5% tax for 4 people.', 480, 5, 4],
       ['Same again, but 1000 USD and 8 people.', 1000, 5, 8],
     ] as const) {
       const request = `Convert ${amount} USD to CAD, add ${tax}% tax, split between ${people} people`;
       const previous = result.snapshot;
+      messages.push(
+        { id: `u${amount}`, role: 'user', content: message },
+        { id: `a${amount}`, role: 'assistant', content: 'Completed', task: previous },
+      );
+      message = next;
       result = await task(
         message,
         [{ action: 'intent', mode: 'replay', request }, ...chain(amount, tax, people)],
-        { messages: history(previous) },
+        { messages },
       );
       expect(result.snapshot.status, result.snapshot.note).toBe('complete');
       expect(result.snapshot.goal).toBe(message);
-      expect(result.snapshot.intent?.request).toBe(request);
+      expect(result.snapshot.intent?.request).toBe(request.replaceAll(', ', ', then '));
       expect(result.useHistory).toBe(false);
       expect(result.snapshot.steps[2].result?.data).toMatchObject({
         value: (amount * 1.375 * (1 + tax / 100)) / people,
@@ -1349,9 +1168,7 @@ describe('conversational multi-tool integration', () => {
       });
       const intentCall = vi
         .mocked(result.session.prompt)
-        .mock.calls.find(([input]) =>
-          String(input).startsWith('Resolve this conversational request'),
-        );
+        .mock.calls.find(([input]) => String(input).startsWith('Plan how to handle'));
       expect(String(intentCall?.[0])).toContain(previous.intent?.request || previous.goal);
     }
   });
@@ -1409,7 +1226,7 @@ describe('conversational multi-tool integration', () => {
           action: 'call',
           tool: 'table.query',
           args: {
-            documentId: csv.id,
+            source: csv.name,
             aggregate: { operation: 'sum', column: 'Amount', groupBy: 'Team' },
           },
         },
@@ -1449,7 +1266,7 @@ describe('conversational multi-tool integration', () => {
       { messages: history(prior) },
     );
     expect(result.snapshot.status).toBe('partial');
-    expect(result.snapshot.note).toContain('preserve the new inputs');
+    expect(result.snapshot.note).toContain('without the new value 300');
     expect(result.snapshot.steps).toEqual([]);
   });
 });
@@ -1537,59 +1354,14 @@ describe('cross-domain dependencies and saved intent', () => {
 });
 
 describe('intent and atomic binding checks', () => {
-  it('executes the model-reviewed override rather than a stale first proposal', async () => {
-    const prior: TaskSnapshot = {
-      goal: 'Calculate 250 * 2, divide by 4',
-      status: 'complete',
-      steps: [],
-    };
-    const result = await task(
-      'Again for 300.',
-      [
-        { action: 'intent', mode: 'replay', request: prior.goal },
-        { action: 'intent_review', request: 'Calculate 300 * 2, divide by 4' },
-        {
-          action: 'call',
-          tool: 'calculator.evaluate',
-          args: { expression: '300*2', label: 'Base' },
-        },
-        {
-          action: 'call',
-          tool: 'calculator.adjust',
-          args: { operation: 'divide', operand: 4, label: 'Share' },
-        },
-      ],
-      { messages: [{ id: 'a', role: 'assistant', content: '125', task: prior }] },
-    );
-    expect(result.snapshot.status, result.snapshot.note).toBe('complete');
-    expect(result.snapshot.intent?.request).toBe('Calculate 300 * 2, divide by 4');
-    expect(result.snapshot.steps[1].result?.data).toMatchObject({ value: 150 });
-  });
-  it('rejects two alternative calculators bound to a single atomic operation', async () => {
-    const { base, session } = fakeModel([
-      { action: 'call', tool: 'calculator.evaluate', args: { expression: '2+2', label: 'Sum' } },
+  it('uses the standalone calculator when nothing was calculated before', async () => {
+    const result = await task('Calculate 2+2', [
+      { action: 'plan', steps: [{ do: 'Calculate 2+2', tool: 'calculator.adjust' }] },
+      { action: 'call', tool: 'calculator.evaluate', args: { expression: '2+2' } },
     ]);
-    const prompt = vi.mocked(session.prompt).getMockImplementation()!;
-    vi.mocked(session.prompt).mockImplementation(async (input, options) => {
-      if (typeof input === 'string' && input.startsWith('Bind tools'))
-        return JSON.stringify({
-          steps: [
-            { tool: 'calculator.evaluate', purpose: 'Sum' },
-            { tool: 'calculator.adjust', purpose: 'Sum again' },
-          ],
-        });
-      return prompt(input, options);
-    });
-    const result = await runTask({
-      goal: 'Calculate 2+2',
-      model: base,
-      documents: [],
-      messages: [],
-      signal: signal(),
-      onUpdate: () => {},
-    });
-    expect(result.snapshot.status).toBe('partial');
-    expect(result.snapshot.steps).toEqual([]);
+    expect(result.snapshot.status, result.snapshot.note).toBe('complete');
+    expect(result.snapshot.plan?.[0].tool).toBe('calculator.evaluate');
+    expect(result.snapshot.steps[0].result?.data).toMatchObject({ value: 4 });
   });
 });
 
@@ -1607,47 +1379,37 @@ describe('calculator input scope', () => {
     const prompts = vi
       .mocked(result.session.prompt)
       .mock.calls.map(([input]) => String(input))
-      .filter((input) => input.startsWith('Generate arguments'));
-    expect(prompts[0]).toContain('NO completed results or valid references');
+      .filter((input) => input.startsWith('Fill in the arguments'));
     expect(prompts[0]).not.toContain('$r1');
-    expect(prompts[1]).toContain('"reference":"$r1.value","value":10');
+    expect(prompts[1]).toContain('$r1.value (10)');
     expect(prompts[1]).not.toContain('$r2');
     expect(result.snapshot.steps[1].result?.data).toMatchObject({ value: 20 });
   });
 });
 
 describe('everyday cross-tool references', () => {
-  it.each(['r1.instant', '$r1.instant'])(
-    'normalizes a model-selected date input %s before executing the next tool',
-    async (instant) => {
-      const result = await task(
-        'Add 2 hours to 2026-11-01T00:30:00-07:00, display the result in Asia/Tokyo, and export as JSON.',
-        [
-          {
-            action: 'call',
-            tool: 'date.calculate',
-            args: { start: '2026-11-01T00:30:00-07:00', amount: 2, unit: 'hours' },
-          },
-          { action: 'call', tool: 'date.convert', args: { instant, timeZone: 'Asia/Tokyo' } },
-          {
-            action: 'call',
-            tool: 'file.export_results',
-            args: { name: 'arrival', format: 'json', resultIds: ['r2'] },
-          },
-        ],
-      );
-      expect(result.snapshot.status, result.snapshot.note).toBe('complete');
-      expect(result.snapshot.steps[1].args.instant).toBe('2026-11-01T09:30:00.000Z');
-      expect(result.snapshot.steps[2].result?.artifact?.content).toContain('6:30:00 PM');
-      const binding = vi
-        .mocked(result.session.prompt)
-        .mock.calls.map(([input]) => String(input))
-        .filter((input) => input.startsWith('Bind tools'));
-      expect(binding[1]).toContain('"instant":"2026-11-01T09:30:00.000Z"');
-      expect(binding[2]).toContain('Perform ONLY this instruction: and export as JSON.');
-      expect(binding[2]).toContain('file.export_results');
-    },
-  );
+  it('takes the earlier date for "display the result" without asking the model to copy it', async () => {
+    const result = await task(
+      'Add 2 hours to 2026-11-01T00:30:00-07:00, display the result in Asia/Tokyo, and export as JSON.',
+      [
+        {
+          action: 'call',
+          tool: 'date.calculate',
+          args: { start: '2026-11-01T00:30:00-07:00', amount: 2, unit: 'hours' },
+        },
+        { action: 'call', tool: 'date.convert' },
+        { action: 'call', tool: 'file.export_current', args: { name: 'arrival', format: 'json' } },
+      ],
+    );
+    expect(result.snapshot.status, result.snapshot.note).toBe('complete');
+    expect(result.snapshot.steps[1].args).toEqual({
+      instant: '2026-11-01T09:30:00.000Z',
+      timeZone: 'Asia/Tokyo',
+    });
+    expect(result.snapshot.steps[2].result?.artifact?.content).toContain('6:30:00 PM');
+    // One plan, one date calculation, one file name.
+    expect(result.snapshot.planningCalls).toBe(3);
+  });
   it('keeps local-data provenance when the model uses a shorthand reference in a public lookup', async () => {
     const fetch = vi.fn();
     vi.stubGlobal('fetch', fetch);
@@ -1702,13 +1464,11 @@ describe('lookup followed by writing', () => {
     vi.stubGlobal('fetch', fetch);
     const result = await task('Search Wikipedia for axolotls and summarize in two sentences.', [
       {
-        action: 'outline',
-        args: {
-          steps: [
-            { kind: 'tool', purpose: 'Search Wikipedia for axolotls' },
-            { kind: 'response', purpose: 'and summarize in two sentences.' },
-          ],
-        },
+        action: 'plan',
+        steps: [
+          { do: 'Search Wikipedia for axolotls', tool: 'wikipedia.search' },
+          { do: 'and summarize in two sentences.', tool: 'reply' },
+        ],
       },
       { action: 'call', tool: 'wikipedia.search', args: { query: 'axolotls' } },
     ]);
@@ -1724,7 +1484,7 @@ describe('lookup followed by writing', () => {
     const request =
       'Create a calendar file for Project review from 2026-11-02T09:00:00-08:00 to 2026-11-02T09:45:00-08:00. Description: Discuss roadmap; bring notes.';
     const result = await task(request, [
-      { action: 'outline', args: { steps: [{ kind: 'tool', purpose: request }] } },
+      { action: 'plan', steps: [{ do: request, tool: 'file.create' }] },
       {
         action: 'call',
         tool: 'file.create',
@@ -1745,7 +1505,7 @@ describe('lookup followed by writing', () => {
     expect(result.snapshot.steps[0].result?.artifact?.content).toContain('DTEND:20261102T174500Z');
     const call = vi
       .mocked(result.session.prompt)
-      .mock.calls.find(([input]) => String(input).startsWith('Generate arguments'));
+      .mock.calls.find(([input]) => String(input).startsWith('Fill in the arguments'));
     expect(JSON.stringify(call?.[1]?.responseConstraint)).toContain(
       '"required":["title","start","end"]',
     );
@@ -1892,7 +1652,7 @@ describe('reference roles in tool schemas', () => {
         {
           action: 'call',
           tool: 'documents.extract',
-          args: { text: { $ref: 'r1.text' }, fields: ['Owner', 'Deadline', 'Email'] },
+          args: { source: 'r1.text', fields: ['Owner', 'Deadline', 'Email'] },
         },
         { action: 'extraction', args: { Owner: 'Alice', Deadline: 'Friday', Email: null } },
         {
@@ -1906,16 +1666,14 @@ describe('reference roles in tool schemas', () => {
     expect(result.snapshot.status, result.snapshot.note).toBe('complete');
     const call = vi
       .mocked(result.session.prompt)
-      .mock.calls.find(([input]) =>
-        String(input).startsWith('Generate arguments for ONE tool call: documents.extract'),
-      );
+      .mock.calls.find(([input]) => String(input).includes('Tool: documents.extract.'));
     const schema = call?.[1]?.responseConstraint as {
       properties: {
-        text: { anyOf: unknown[] };
+        source: { enum: string[] };
         fields: { items: { type: string; anyOf?: unknown } };
       };
     };
-    expect(schema.properties.text.anyOf).toBeDefined();
+    expect(schema.properties.source.enum).toEqual(['notes.md', 'r1.text']);
     expect(schema.properties.fields.items.type).toBe('string');
     expect(schema.properties.fields.items.anyOf).toBeUndefined();
     expect(JSON.stringify(schema)).not.toContain('references');
@@ -2073,7 +1831,7 @@ describe('lightweight conversational replies', () => {
       expect(outcome.snapshot.planningCalls).toBe(1);
       expect(outcome.snapshot.steps).toEqual([]);
       expect(outcome.context).toBeUndefined();
-      expect(outcome.useHistory).toBe(false);
+      expect(outcome.useHistory).toBe(true);
       expect(outcome.session.prompt).toHaveBeenCalledTimes(1);
       expect(outcome.session.promptStreaming).not.toHaveBeenCalled();
     },
@@ -2091,7 +1849,7 @@ describe('lightweight conversational replies', () => {
     expect(outcome.snapshot.conversational).toBe(true);
     expect(outcome.snapshot.planningCalls).toBe(1);
     expect(String(vi.mocked(outcome.session.prompt).mock.calls[0][0])).toContain(
-      'Does THIS user message',
+      'Plan how to handle',
     );
     expect(outcome.context).toBeUndefined();
   });
@@ -2134,55 +1892,17 @@ describe('lightweight conversational replies', () => {
 });
 
 describe('tool availability during lightweight task routing', () => {
-  it('does not offer calculators for a clock request without numeric inputs', async () => {
+  it('reads the clock from a fixed list of timezones', async () => {
     const outcome = await task('Hello, what time is it in UTC?', [
       { action: 'call', tool: 'datetime.now', args: { query: 'UTC' } },
     ]);
     expect(outcome.snapshot.status, outcome.snapshot.note).toBe('complete');
-    const prompt = vi
+    const call = vi
       .mocked(outcome.session.prompt)
-      .mock.calls.map(([input]) => String(input))
-      .find((input) => input.startsWith('Bind tools'))!;
-    const offered = JSON.parse(prompt.split('\nTools: ')[1].split('\nCompleted inputs: ')[0]) as {
-      tool: string;
-    }[];
-    expect(offered.map((item) => item.tool)).toEqual(['datetime.now']);
-    const argumentsPrompt = vi
-      .mocked(outcome.session.prompt)
-      .mock.calls.map(([input]) => String(input))
-      .find((input) => input.startsWith('Generate arguments for ONE clock'))!;
-    expect(argumentsPrompt).toContain('machine parameter, never a question or sentence');
-    expect(argumentsPrompt).not.toContain('calculator.adjust');
-  });
-  it('offers arithmetic utilities after a numeric tool result even when routing only selected currency', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue(reply({ base: 'USD', date: '2026-10-30', rates: { CAD: 1.375 } })),
-    );
-    const { base, session } = fakeModel([
-      { action: 'call', tool: 'currency.convert', args: { amount: 10, from: 'USD', to: 'CAD' } },
-      {
-        action: 'call',
-        tool: 'calculator.adjust',
-        args: { operation: 'divide', operand: 2, label: 'Share' },
-      },
-    ]);
-    const original = vi.mocked(session.prompt).getMockImplementation()!;
-    vi.mocked(session.prompt).mockImplementation((input, options) =>
-      typeof input === 'string' && input.startsWith('Select only the tool groups')
-        ? Promise.resolve(JSON.stringify({ useHistory: false, groups: ['currency'] }))
-        : original(input, options),
-    );
-    const outcome = await runTask({
-      goal: 'Convert 10 USD to CAD, divide by 2',
-      model: base,
-      documents: [],
-      messages: [],
-      signal: signal(),
-      onUpdate: () => {},
+      .mock.calls.find(([input]) => String(input).includes('Tool: datetime.now.'));
+    expect(call?.[1]?.responseConstraint).toMatchObject({
+      properties: { query: { enum: expect.arrayContaining(['local', 'timezone', 'UTC']) } },
     });
-    expect(outcome.snapshot.status, outcome.snapshot.note).toBe('complete');
-    expect(outcome.snapshot.steps[1].result?.data).toMatchObject({ value: 6.875 });
   });
 });
 
@@ -2229,9 +1949,8 @@ describe('conversational history isolation', () => {
     const intentPrompt = vi
       .mocked(outcome.session.prompt)
       .mock.calls.map(([input]) => String(input))
-      .find((input) => input.startsWith('Resolve this conversational request'))!;
+      .find((input) => input.startsWith('Plan how to handle'))!;
     expect(intentPrompt).toContain('Calculate 10 * 2');
-    expect(intentPrompt).not.toContain('"request":"Hello"');
     expect(outcome.snapshot.steps[0].result?.data).toMatchObject({ value: 60 });
   });
 });
@@ -2242,13 +1961,9 @@ describe('prose routing before tool planning', () => {
     'Summarize these meeting notes: Maya owns the pilot; deadline Friday.',
   ])('honors a model prose decision without executing a tool: %s', async (goal) => {
     const { base, session } = fakeModel([]);
-    session.prompt = vi.fn().mockResolvedValue(
-      JSON.stringify({
-        hasRequest: true,
-        fileRequested: false,
-        needsTools: false,
-      }),
-    );
+    session.prompt = vi
+      .fn()
+      .mockResolvedValue(JSON.stringify({ steps: [{ do: goal, tool: 'reply' }] }));
     const outcome = await runTask({
       goal,
       model: base,
@@ -2275,28 +1990,18 @@ describe('bounded sandbox repair', () => {
         sources: [],
         data: { value: { red: 3, blue: 2, green: 1 }, logs: [] },
       });
-    const { base, session } = fakeModel([
+    const { base } = fakeModel([
       {
         action: 'call',
         tool: 'javascript.run',
         args: { code: 'const input = "red"; return input;' },
       },
       {
-        action: 'call',
+        action: 'retry',
         tool: 'javascript.run',
         args: { code: 'return {red:3, blue:2, green:1};' },
       },
     ]);
-    const original = vi.mocked(session.prompt).getMockImplementation()!;
-    vi.mocked(session.prompt).mockImplementation((input, options) => {
-      if (typeof input === 'string' && input.startsWith('Bind tools'))
-        return Promise.resolve(
-          JSON.stringify({
-            steps: [{ tool: 'javascript.run', purpose: 'Count these words using JavaScript' }],
-          }),
-        );
-      return original(input, options);
-    });
     const outcome = await runTask({
       goal: 'Count these words using JavaScript',
       model: base,
@@ -2311,5 +2016,189 @@ describe('bounded sandbox repair', () => {
     expect(outcome.context?.data).toMatchObject({
       results: [{ data: { value: { red: 3, blue: 2, green: 1 } } }],
     });
+  });
+});
+
+describe('attachments, repairs and evidence', () => {
+  const notes = {
+    id: 'd1',
+    name: 'notes.txt',
+    text: 'one two three',
+  } as unknown as LocalDocument;
+  it('hands an attached file to JavaScript without a separate step to read it', async () => {
+    const run = vi.spyOn(javascript, 'runJavaScript').mockResolvedValue({
+      tool: 'javascript',
+      summary: 'Counted',
+      sources: [],
+      data: { value: 3, logs: [] },
+    });
+    const outcome = await task(
+      'Use JavaScript to count the words in notes.txt',
+      [
+        {
+          action: 'call',
+          tool: 'javascript.run',
+          args: { code: 'return input.split(" ").length', input: { $ref: 'a1.text' } },
+        },
+      ],
+      { documents: [notes] },
+    );
+    expect(outcome.snapshot.note).toBeUndefined();
+    expect(run.mock.calls[0]).toContain('one two three');
+    // The file itself is not a step, and its result is private.
+    expect(outcome.snapshot.steps.map((step) => step.tool)).toEqual(['javascript.run']);
+    expect(outcome.snapshot.steps[0].local).toBe(true);
+  });
+  it('reads \\b in code as a word boundary, not as the backspace that JSON makes of it', async () => {
+    const run = vi.spyOn(javascript, 'runJavaScript').mockResolvedValue({
+      tool: 'javascript',
+      summary: 'Counted',
+      sources: [],
+      data: { value: 2, logs: [] },
+    });
+    await task('Use JavaScript to count the words in "one two"', [
+      {
+        action: 'call',
+        tool: 'javascript.run',
+        args: { code: 'return "one two".match(/\b\\w+/g).length' },
+      },
+    ]);
+    expect(run.mock.calls.at(-1)![0]).toBe('return "one two".match(/\\b\\w+/g).length');
+  });
+  it('can take a percentage of the previous number, not only add or remove one', async () => {
+    const outcome = await task('Calculate 125 + 75, multiply by 15%, multiply by 3', [
+      { action: 'call', tool: 'calculator.evaluate', args: { expression: '125+75' } },
+      { action: 'call', tool: 'calculator.adjust', args: { operation: 'percent_of', operand: 15 } },
+      { action: 'call', tool: 'calculator.adjust', args: { operation: 'multiply', operand: 3 } },
+    ]);
+    expect(outcome.snapshot.status, outcome.snapshot.note).toBe('complete');
+    expect(outcome.snapshot.steps.at(-1)?.result?.data).toMatchObject({ value: 90 });
+  });
+  it('labels each result with its own step after a repaired one', async () => {
+    const outcome = await task('Calculate 6 divided by 2, add 4', [
+      { action: 'call', tool: 'calculator.evaluate', args: { expression: '6/2/0' } },
+      { action: 'retry', tool: 'calculator.evaluate', args: { expression: '6/2' } },
+      { action: 'call', tool: 'calculator.adjust', args: { operation: 'add', operand: 4 } },
+    ]);
+    expect(outcome.snapshot.status, outcome.snapshot.note).toBe('complete');
+    const { results } = outcome.context!.data as { results: { id: string; step: string }[] };
+    expect(results.map((item) => item.step)).toEqual(['Calculate 6 divided by 2', 'add 4']);
+  });
+  it('never makes up content when there is nothing to export', async () => {
+    const messages: Message[] = [
+      { id: 'u', role: 'user', content: 'Sort the table' },
+      {
+        id: 'a',
+        role: 'assistant',
+        content: 'Could not complete',
+        error: true,
+        task: {
+          goal: 'Sort the table',
+          status: 'partial',
+          steps: [],
+          instructions: ['Sort the table'],
+          plan: [{ tool: 'table.query', purpose: 'Sort the table' }],
+        },
+      } as unknown as Message,
+    ];
+    const outcome = await task(
+      'Export that table as CSV',
+      [
+        {
+          action: 'plan',
+          mode: 'use_results',
+          steps: [{ do: 'Export that table as CSV', tool: 'file.export_current' }],
+        },
+      ],
+      { messages },
+    );
+    expect(outcome.snapshot.status).toBe('partial');
+    expect(outcome.snapshot.steps).toEqual([]);
+    expect(outcome.snapshot.note).toContain('no completed result to export');
+  });
+  it('exports an attached table when the message asks for nothing else', async () => {
+    const outcome = await task(
+      'Export stock.csv as JSON',
+      [
+        {
+          action: 'call',
+          tool: 'file.export_current',
+          args: { name: 'stock', format: 'json' },
+        },
+      ],
+      { documents: [csv] },
+    );
+    expect(outcome.snapshot.status, outcome.snapshot.note).toBe('complete');
+    expect(outcome.snapshot.steps[0].result?.artifact?.content).toContain(csv.table!.columns[0]);
+  });
+  it('accepts a formula the model stands by after a question about it', async () => {
+    const same = { expression: '4*5' };
+    const outcome = await task('Work out the area of room 2, which is 4 by 5', [
+      {
+        action: 'plan',
+        steps: [{ do: 'the area of room 2, which is 4 by 5', tool: 'calculator.evaluate' }],
+      },
+      { action: 'call', tool: 'calculator.evaluate', args: same },
+      { action: 'retry', tool: 'calculator.evaluate', args: same },
+    ]);
+    expect(outcome.snapshot.status, outcome.snapshot.note).toBe('complete');
+    expect(outcome.snapshot.steps[0].result?.data).toMatchObject({ value: 20 });
+  });
+  it('lets the answer to a question complete a command that needs permission', async () => {
+    const onRename = vi.fn();
+    const pending = {
+      id: 'a',
+      role: 'assistant',
+      content: 'What should the title be?',
+      task: { goal: 'Rename this chat', status: 'clarify', steps: [] },
+    } as unknown as Message;
+    const messages: Message[] = [{ id: 'u', role: 'user', content: 'Rename this chat' }, pending];
+    const rename = {
+      action: 'call',
+      tool: 'conversation.rename',
+      args: { title: 'Garden plans' },
+      purpose: 'Rename this chat to Garden plans',
+    };
+    const outcome = await task('Garden plans', [rename], { messages, onRename });
+    expect(outcome.snapshot.status, outcome.snapshot.note).toBe('complete');
+    expect(onRename).toHaveBeenCalledWith('Garden plans');
+  });
+  it('adds calendar months in code, at the offset of the date', async () => {
+    const add = async (start: string, amount: number, unit: string) => {
+      const env = { request: '', documents: [], signal: signal(), results: [] };
+      const added = await executeTaskTool(
+        'date.calculate',
+        { start, amount, unit },
+        env as unknown as Parameters<typeof executeTaskTool>[2],
+      );
+      return (added.data as { value: string }).value;
+    };
+    expect(await add('2027-01-31', 1, 'months')).toBe('2027-02-28');
+    expect(await add('2026-10-30', 3, 'months')).toBe('2027-01-30');
+    expect(await add('2028-02-29', -1, 'years')).toBe('2027-02-28');
+    expect(await add('2026-10-30', 2, 'weeks')).toBe('2026-11-13');
+    // March 1 in UTC, but still February 28 where it was written.
+    expect(await add('2027-02-28T20:00:00-08:00', 1, 'months')).toBe('2027-03-29T04:00:00.000Z');
+  });
+  it('still works in a browser that cannot enforce a response format', async () => {
+    const { base, session } = fakeModel([
+      { action: 'call', tool: 'calculator.evaluate', args: { expression: '6*7' } },
+    ]);
+    const answer = vi.mocked(session.prompt).getMockImplementation()!;
+    vi.mocked(session.prompt).mockImplementation(async (input, options) => {
+      if (options?.responseConstraint)
+        throw new DOMException('Unsupported schema', 'NotSupportedError');
+      return answer(input, options);
+    });
+    const outcome = await runTask({
+      goal: 'Calculate 6 times 7',
+      model: base,
+      documents: [],
+      messages: [],
+      signal: signal(),
+      onUpdate: () => {},
+    });
+    expect(outcome.snapshot.status, outcome.snapshot.note).toBe('complete');
+    expect(outcome.snapshot.steps[0].result?.data).toMatchObject({ value: 42 });
   });
 });

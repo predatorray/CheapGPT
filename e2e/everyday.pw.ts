@@ -26,9 +26,10 @@ test('travel scheduling converts the calculated instant and exports that result'
     timeZone: 'Asia/Tokyo',
   });
   expect(data[0].data.value).toContain('6:30:00 PM');
-  const routing = (await calls(page)).plans.filter((prompt) => prompt.startsWith('Bind tools'));
-  expect(routing[1]).toContain('"instant":"2026-11-01T09:30:00.000Z"');
-  expect(routing[2]).toContain('"timeZone":"Asia/Tokyo"');
+  // The converted date and its timezone are the only possible choices: no model call for them.
+  expect((await calls(page)).plans.some((prompt) => prompt.includes('Tool: date.convert.'))).toBe(
+    false,
+  );
 });
 
 test('calendar invitation preserves title, offsets and description in an ICS download', async ({
@@ -63,7 +64,7 @@ test('calendar invitation preserves title, offsets and description in an ICS dow
 
 test('inventory filtering and sorting exports actual remaining rows', async ({ page }) => {
   await model(page, [
-    call('documents.read', { documentId: '@attachment:inventory.csv' }),
+    call('documents.read', { documentId: 'inventory.csv' }),
     call('table.query', {
       source: 'r1.table',
       filter: { column: 'Stock', op: 'lt', value: 5 },
@@ -122,9 +123,9 @@ test('meeting notes extraction exports evidence-backed fields and null for missi
   page,
 }) => {
   await model(page, [
-    call('documents.read', { documentId: '@attachment:meeting.txt' }),
+    call('documents.read', { documentId: 'meeting.txt' }),
     call('documents.extract', {
-      text: { $ref: 'r1.text' },
+      source: 'r1.text',
       fields: ['Owner', 'Deadline', 'Budget'],
     }),
     { action: 'extraction', args: { Owner: 'Maya', Deadline: '2026-11-06', Budget: null } },
@@ -150,13 +151,11 @@ test('meeting notes extraction exports evidence-backed fields and null for missi
 test('lookup plus two-sentence summary performs only the lookup', async ({ page }) => {
   await model(page, [
     {
-      action: 'outline',
-      args: {
-        steps: [
-          { kind: 'tool', purpose: 'Search Wikipedia for axolotls' },
-          { kind: 'response', purpose: 'and summarize in two sentences.' },
-        ],
-      },
+      action: 'plan',
+      steps: [
+        { do: 'Search Wikipedia for axolotls', tool: 'wikipedia.search' },
+        { do: 'and summarize in two sentences.', tool: 'reply' },
+      ],
     },
     call('wikipedia.search', { query: 'axolotls' }),
     finish,
@@ -191,7 +190,7 @@ test('follow-up download selects the final sorted table instead of intermediate 
   page,
 }) => {
   await model(page, [
-    call('documents.read', { documentId: '@attachment:inventory.csv' }),
+    call('documents.read', { documentId: 'inventory.csv' }),
     call('table.query', { source: 'r1.table', filter: { column: 'Stock', op: 'lt', value: 5 } }),
     call('table.query', { source: 'r2.table', sort: { column: 'Stock', direction: 'asc' } }),
     call('file.export_results', { name: 'inventory', format: 'csv', resultIds: ['r3'] }),
@@ -213,19 +212,16 @@ test('follow-up download selects the final sorted table instead of intermediate 
     '"Item","Stock"\r\n"Tape","1"\r\n"Pencils","3"',
   );
   const observed = (await calls(page)).plans
-    .filter((prompt) =>
-      prompt.startsWith('Generate arguments for ONE tool call: file.export_results'),
-    )
+    .filter((prompt) => prompt.includes('Tool: file.export_results.'))
     .at(-1)!;
-  const schema = JSON.parse(observed.split('Allowed schema: ')[1].split('\n')[0]);
-  expect(schema.properties.resultIds.items.enum).toEqual(['p1', 'p2', 'p3']);
+  expect(observed).toContain('"resultIds": ["p1" | "p2" | "p3", …]');
 });
 
 test('current-result export binds to the last data table without model-written result IDs', async ({
   page,
 }) => {
   await model(page, [
-    call('documents.read', { documentId: '@attachment:inventory.csv' }),
+    call('documents.read', { documentId: 'inventory.csv' }),
     call('table.query', { source: 'r1.table', filter: { column: 'Stock', op: 'lt', value: 5 } }),
     call('table.query', { source: 'r2.table', sort: { column: 'Stock', direction: 'asc' } }),
     call('file.export_current', { name: 'sorted', format: 'csv' }),
@@ -242,10 +238,13 @@ test('current-result export binds to the last data table without model-written r
   expect(await readFile((await (await download).path())!, 'utf8')).toBe(
     '"Item","Stock"\r\n"Tape","1"\r\n"Pencils","3"',
   );
-  expect(JSON.stringify((await calls(page)).replies)).toContain('resultIds');
+  // The model hears about the file, but not the ids that link it to its table.
+  const replies = JSON.stringify((await calls(page)).replies);
+  expect(replies).toContain('Prepared **sorted.csv**');
+  expect(replies).not.toContain('resultIds');
 });
 
-test('ordinary email drafting receives final-response instructions without invented email tools', async ({
+test('ordinary email drafting reaches the model as written, without invented email tools', async ({
   page,
 }) => {
   await model(page, [], "Hi Sam, could you share Friday's agenda? Thanks!");
@@ -254,8 +253,9 @@ test('ordinary email drafting receives final-response instructions without inven
   const observed = await calls(page);
   expect(observed.replies).toHaveLength(1);
   const reply = observed.replies[0] as { content: string }[];
-  expect(reply.at(-1)?.content).toContain('FINAL RESPONSE phase');
-  expect(reply.at(-1)?.content).toContain('Draft a short polite email to Sam');
+  expect(reply.at(-1)?.content).toBe(
+    'Draft a short polite email to Sam asking for Friday’s agenda. Don’t send it.',
+  );
   await expect(page.getByLabel('Task progress')).toHaveCount(0);
   await expect(page.locator('.assistant .message-content')).toContainText('Hi Sam');
 });
@@ -290,7 +290,7 @@ test('a greeting after a completed task does not replay that task', async ({ pag
   const after = await calls(page);
   expect(after.plans).toHaveLength(before.plans.length + 1);
   expect(after.replies).toHaveLength(before.replies.length + 1);
-  expect(after.plans.at(-1)).toContain('Does THIS user message');
+  expect(after.plans.at(-1)).toContain('Plan how to handle');
 });
 
 test('a greeting prefix does not bypass a requested clock lookup', async ({ page }) => {

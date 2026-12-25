@@ -1,3 +1,4 @@
+import type { InputFormat } from './grounding';
 import type { ToolResult } from './types';
 
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
@@ -26,6 +27,8 @@ export interface TaskStep extends TaskCall {
   summary: string;
   result?: ToolResult;
   error?: string;
+  // A public tool ran on a private value, so its result is private too.
+  local?: boolean;
 }
 export interface TaskSnapshot {
   goal: string;
@@ -49,8 +52,12 @@ export interface TaskOutcome {
   deadline: number;
 }
 export interface Schema {
+  // Accepts a reference to an earlier result.
   references?: boolean;
+  // Limits the value to one the user or an earlier result supplied.
+  from?: InputFormat;
   type?: 'object' | 'array' | 'string' | 'number' | 'integer' | 'boolean';
+  anyOf?: Schema[];
   properties?: Record<string, Schema>;
   required?: string[];
   additionalProperties?: boolean;
@@ -110,30 +117,6 @@ export function validate(schema: Schema, value: unknown, path = 'args'): void {
     throw new Error(`${path} must be true or false.`);
 }
 
-// Nano sometimes flattens a variable's reference beside its name. This one shape has
-// an unambiguous meaning; do not discard siblings on other reference objects.
-export function normalizeCallReferences(call: TaskCall): TaskCall {
-  if (call.tool !== 'calculator.evaluate' || !Array.isArray(call.args.variables)) return call;
-  return {
-    ...call,
-    args: {
-      ...call.args,
-      variables: call.args.variables.map((variable) => {
-        if (
-          variable &&
-          typeof variable === 'object' &&
-          !Array.isArray(variable) &&
-          Object.keys(variable).length === 2 &&
-          typeof variable.name === 'string' &&
-          typeof variable.$ref === 'string'
-        )
-          return { name: variable.name, value: { $ref: variable.$ref } };
-        return variable;
-      }),
-    },
-  };
-}
-
 // References address successful structured outputs, never model-written summaries or prototype properties.
 export function resolveArgs(value: Json, steps: TaskStep[], depth = 0, location = 'args'): Json {
   if (depth > 12) throw new Error('Arguments are nested too deeply.');
@@ -143,7 +126,7 @@ export function resolveArgs(value: Json, steps: TaskStep[], depth = 0, location 
     if ('$ref' in value) {
       if (Object.keys(value).length !== 1 || typeof value.$ref !== 'string')
         throw new Error(
-          `Invalid reference at ${location}: use {"$ref":"r1.field"} as a field value, without sibling properties. Calculator variables use {"name":"amount","value":{"$ref":"r1.value"}}.`,
+          `Invalid reference at ${location}: use {"$ref":"r1.field"} as a field value, without sibling properties.`,
         );
       const [id, ...path] = value.$ref
         .trim()

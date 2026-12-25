@@ -1,5 +1,9 @@
 # README live browser verification — incomplete
 
+> These checks were made with real Gemini Nano on an earlier version of the task runner. The
+> runner has since been rewritten and these checks have not been repeated on it. See
+> [evals](evals.md) for measurements of the current version with a stand-in model.
+
 Tested against localhost:5173 in the user's Chrome with its real LanguageModel.
 No native model or provider fixtures were injected into these live checks.
 
