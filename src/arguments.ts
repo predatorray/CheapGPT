@@ -8,6 +8,7 @@ import {
   matchesFormat,
   numbers,
   percentages,
+  takesPart,
   type Grounding,
   type InputFormat,
 } from './grounding';
@@ -132,8 +133,15 @@ export function narrowArguments(spec: TaskTool, step: string, ground: Grounding)
         : earlier
             .filter((field) => matchesFormat(from, field.value, field.key))
             .map((field) => field.value);
-    // "Show that in Madrid": without a date in the step itself, it means the earlier result.
-    if (from === 'instant' && values.length && !instants(step).length) return enumOf(values);
+    if (from === 'instant' && !instants(step).length) {
+      // A date the user wrote comes first, until a step has used it.
+      const unused = (given || []).filter(
+        (value) => !ground.results.some((item) => Object.values(item.args).includes(value)),
+      );
+      if (unused.length) return enumOf(unused);
+      // "Show that in Madrid": without a date in the step itself, it means the earlier result.
+      if (values.length) return enumOf(values);
+    }
     if (given === undefined) return plain;
     let options = unique([...given, ...values]).slice(0, 500);
     if (from === 'repository' || from === 'url' || from === 'document') {
@@ -215,7 +223,12 @@ export function narrowArguments(spec: TaskTool, step: string, ground: Grounding)
     const all = props.operation.enum as string[];
     // "5%" is always a percentage operation and "5" never is.
     const percent = percentages(step).length > 0;
-    props.operation.enum = all.filter((name) => name.includes('percent') === percent);
+    const part = takesPart(step);
+    props.operation.enum = all.filter((name) =>
+      percent && part
+        ? name === 'percent_of'
+        : name.endsWith('_percent') === percent && name !== 'percent_of',
+    );
   }
   if (spec.id === 'documents.extract') {
     delete props.text;
@@ -255,6 +268,11 @@ export function narrowArguments(spec: TaskTool, step: string, ground: Grounding)
     props.input = reference([`${file.id}.${file.part}`]);
     schema.required = ['code', 'input'];
   }
+  if (spec.id === 'file.export_results' && mentions(step, 'csv')) {
+    // A CSV file is one table, so an earlier version of the same table does not belong in it.
+    const kept = ground.results.filter((item) => !replacedTable(item, ground));
+    if (kept.length) ground = { ...ground, results: kept };
+  }
   if (props.format?.enum) {
     const named = (props.format.enum as string[]).filter((format) => mentions(step, format));
     if (named.length === 1) props.format.enum = named;
@@ -267,6 +285,15 @@ export function narrowArguments(spec: TaskTool, step: string, ground: Grounding)
   }
   return { schema, missing, only: missing ? undefined : singleChoice(schema) };
 }
+
+// A table that a later step already sorted, filtered or totalled.
+const replacedTable = (item: TaskStep, ground: Grounding) =>
+  ground.results.some(
+    (later) =>
+      later.tool === 'table.query' &&
+      later.status === 'done' &&
+      String(later.args.source ?? '').startsWith(`${item.id}.`),
+  );
 
 // The one attached file a step names, as a result the code can receive.
 function namedFile(step: string, ground: Grounding) {
@@ -336,29 +363,53 @@ export function argumentProblem(
     const used = (expression.match(/\d+(?:\.\d+)?/g) || []).map(Number);
     const near = (value: number) => used.some((item) => Math.abs(item - value) < 1e-9);
     const rates = percentages(step);
-    for (const rate of rates) {
-      const written =
-        new RegExp(`(?<![\\d.])${String(rate).replace('.', '\\.')}(?:%|\\)?/100(?!\\d))`).test(
+    const unwritten = rates.filter(
+      (rate) =>
+        !new RegExp(`(?<![\\d.])${String(rate).replace('.', '\\.')}(?:%|\\)?/100(?!\\d))`).test(
           expression,
-        ) || [rate / 100, 1 + rate / 100, 1 - rate / 100].some(near);
-      if (!written) return wrong(`Write ${rate}% as ${rate}/100 in the expression.`);
-    }
+        ) && ![rate / 100, 1 + rate / 100, 1 - rate / 100].some(near),
+    );
     const lost = digits(step).filter(
       (value) => !rates.includes(Math.abs(value)) && !near(Math.abs(value)),
     );
-    if (lost.length)
+    const unused = lost.length
+      ? `The expression does not use ${lost.join(' and ')} from this step. Use every number the step needs.`
+      : '';
+    if (unwritten.length)
+      return wrong(
+        `Write ${unwritten.map((rate) => `${rate}% as ${rate}/100`).join(' and ')} in the expression. ${unused}`.trim(),
+      );
+    if (unused) return doubtful(unused);
+    // 15/100*48.20 is only the tax, not the bill with tax.
+    const [rate] = rates;
+    if (
+      rates.length === 1 &&
+      !takesPart(step) &&
+      !/[+-]/.test(expression) &&
+      ![1 + rate / 100, 1 - rate / 100].some(near)
+    )
       return doubtful(
-        `The expression does not use ${lost.join(' and ')} from this step. Use every number the step needs.`,
+        `This calculates only the ${rate}% itself. For X with ${rate}% added write X*(1+${rate}/100), for X with ${rate}% taken off write X*(1-${rate}/100).`,
       );
   }
   if (spec.id === 'javascript.run') {
-    // Code that only knows a file's name works on the name, not on the file.
     const code = String(args.code);
+    const use = 'The variable input already holds its content: use input in the code.';
+    // Code without input works on the file's name, or on the shortened text shown in the prompt.
     const name = namedFile(step, ground)?.name;
-    if (name && !/\binput\b/.test(code) && code.toLowerCase().includes(name.toLowerCase()))
+    if (name && !/\binput\b/.test(code)) return wrong(`The code does not read ${name}. ${use}`);
+    // Result ids belong in input. Inside the code they are unknown names.
+    const id = ground.results.find(
+      (item) =>
+        new RegExp(`(?<![\\w$.])${item.id}\\s*[.[]`).test(code) &&
+        !new RegExp(`\\b(?:const|let|var)\\s+${item.id}\\b`).test(code),
+    )?.id;
+    if (id)
       return wrong(
-        `The code cannot open ${name}. The variable input already holds its content: use input in the code.`,
+        `The code cannot see ${id}. ${args.input === undefined ? `Set input to a {"$ref": …} of ${id} and use input in the code.` : use}`,
       );
+    if (!/\breturn\b|\bconsole\./.test(code))
+      return wrong('The code returns nothing. End it with return and the value.');
   }
   if (spec.id === 'table.query' && isRecord(args.aggregate) && Array.isArray(args.select)) {
     const { column, operation } = args.aggregate;
@@ -498,10 +549,25 @@ export function argumentPrompt(
     .map((item) => `${item.id} = ${JSON.stringify(preview(item.result!.data!, 1200 >> level))}`);
   const tables = tableSources(ground);
   const numeric = resultFields(ground.results).filter(mainNumber);
+  // Code for a file has to read it from input, which the general example does not show.
+  const $ref =
+    spec.id === 'javascript.run' && schema.properties?.input?.properties?.$ref?.enum?.[0];
+  const example = $ref
+    ? {
+        step: 'find the longest word in that file',
+        args: {
+          code: `return ${String($ref).endsWith('.table') ? "input.rows.flat().join(' ')" : 'input'}.split(/\\s+/).sort((a, b) => b.length - a.length)[0];`,
+          input: { $ref },
+        },
+      }
+    : spec.id === 'calculator.evaluate' && percentages(step).length && !takesPart(step)
+      ? // "30% of 250" would teach the model to answer "250 with 30% tax" with only the tax.
+        { step: 'what is 250 with 30% added', args: { expression: '250*(1+30/100)' } }
+      : spec.example;
   return [
     `Fill in the arguments for one tool call. Output only the JSON object.
 Tool: ${spec.id}. ${spec.description}
-Example: for the step ${JSON.stringify(spec.example.step)} the arguments are ${JSON.stringify(spec.example.args)}`,
+Example: for the step ${JSON.stringify(example.step)} the arguments are ${JSON.stringify(example.args)}`,
     dated ? calendar(new Date()) : '',
     options.memory || '',
     spec.id === 'table.query'

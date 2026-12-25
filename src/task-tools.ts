@@ -64,7 +64,7 @@ export const taskTools: TaskTool[] = [
     group: 'calculator',
     purpose: 'apply one +, -, *, / or % change to the number the previous step produced',
     description:
-      'Applies one operation to the current number, which is filled in automatically with its currency. add_percent adds that percentage (tax, tip, markup); subtract_percent takes it off (discount); divide splits equally.',
+      'Applies one operation to the current number, which is filled in automatically with its currency. add_percent adds that percentage (tax, tip, markup); subtract_percent takes it off (discount); percent_of keeps only that part ("15% of it", "multiply by 15%"); divide splits equally.',
     example: {
       step: 'take off a 15% discount',
       args: { operation: 'subtract_percent', operand: 15 },
@@ -73,7 +73,15 @@ export const taskTools: TaskTool[] = [
       {
         operation: {
           type: 'string',
-          enum: ['add', 'subtract', 'multiply', 'divide', 'add_percent', 'subtract_percent'],
+          enum: [
+            'add',
+            'subtract',
+            'multiply',
+            'divide',
+            'add_percent',
+            'subtract_percent',
+            'percent_of',
+          ],
         },
         operand: number,
         label: { ...short, maxLength: 80 },
@@ -102,7 +110,8 @@ export const taskTools: TaskTool[] = [
   {
     id: 'datetime.now',
     group: 'datetime',
-    purpose: 'tell the current date or time, or the user’s own timezone',
+    purpose:
+      'tell the current date or time, or the user’s own timezone; other tools know today’s date already',
     description:
       'Reads the device clock. query is "timezone" for the user’s own timezone, "local" for the date or time here, or the timezone of another place.',
     example: { step: 'what time is it in Paris', args: { query: 'Europe/Paris' } },
@@ -111,7 +120,8 @@ export const taskTools: TaskTool[] = [
   {
     id: 'date.calculate',
     group: 'date_math',
-    purpose: 'add or subtract days, weeks, months, years, hours or minutes from a date',
+    purpose:
+      'add or subtract days, weeks, months, years, hours or minutes from a given date or today',
     description:
       'Adds elapsed time to a date (YYYY-MM-DD) or a date-time with a UTC offset. Use a negative amount to go back. Not business days.',
     example: {
@@ -287,13 +297,13 @@ export const taskTools: TaskTool[] = [
     id: 'javascript.run',
     group: 'javascript',
     purpose:
-      'run a small program to count things, process text or data, or compute what other tools cannot; not for only writing code',
+      'get an answer by running a small program: count things, process text or data, compute what other tools cannot. To write code for the user to read, choose reply',
     description:
-      'code is the body of a synchronous function and must end with return. The variable input already holds the input argument: never declare it. No browser, network, imports, timers or async. Return only the answer the step asks for; when that is a table, return { table: { columns: [...], rows: [[...]] } }.',
+      'code is the body of a synchronous function and must end with return. The variable input already holds the input argument: never declare it. Write strings in single quotes, and every backslash twice, as in /\\\\d+/. No browser, network, imports, timers or async. Return only the answer the step asks for; when that is a table, return { table: { columns: [...], rows: [[...]] } }.',
     example: {
       step: 'count the vowels in banana',
       args: {
-        code: 'const text = "banana"; return [...text].filter(c => "aeiou".includes(c)).length;',
+        code: "const text = 'banana'; return [...text].filter(c => 'aeiou'.includes(c)).length;",
       },
     },
     schema: obj({ code: str, input: { references: true } }, ['code']),
@@ -659,6 +669,7 @@ export async function executeTaskTool(
       divide: `(${value})/(${operand})`,
       add_percent: `(${value})*(1+(${operand})/100)`,
       subtract_percent: `(${value})*(1-(${operand})/100)`,
+      percent_of: `(${value})*(${operand})/100`,
     };
     const output = await executeTaskTool(
       'calculator.evaluate',

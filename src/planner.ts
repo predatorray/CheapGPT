@@ -2,7 +2,7 @@ import type { LocalDocument, TaskStep } from './task-types';
 import type { Message } from './types';
 import { validate, type Schema } from './task-types';
 import { taskTools, type TaskTool } from './task-tools';
-import { digits, instants, repositories, urls } from './grounding';
+import { digits, instants, numbers, repositories, urls } from './grounding';
 import { loadMemory, requestsMemoryChange } from './memory';
 import { requestsCurrentIp } from './ip';
 
@@ -88,6 +88,8 @@ export function availableTools(input: PlanInput): TaskTool[] {
   });
 }
 
+// Small models lean towards the last example, so a plain one-step request comes last. There is
+// no example of a question: they would copy it for messages that lack nothing.
 const examples: { message: string; steps: PlanStep[] }[] = [
   {
     message: 'Change 90 GBP into JPY, take off a 5% fee, halve it and save as JSON',
@@ -118,8 +120,12 @@ const examples: { message: string; steps: PlanStep[] }[] = [
     steps: [{ do: 'Rewrite this politely: send me the keys', tool: REPLY }],
   },
   {
-    message: 'Turn my money into something else',
-    steps: [{ do: 'How much money, and from which currency to which?', tool: ASK }],
+    message: 'I need a shell script that zips a folder',
+    steps: [{ do: 'I need a shell script that zips a folder', tool: REPLY }],
+  },
+  {
+    message: 'A 4 kg bag costs 30. What is the price per kg?',
+    steps: [{ do: 'A 4 kg bag costs 30. What is the price per kg?', tool: 'calculator.evaluate' }],
   },
 ];
 
@@ -196,7 +202,7 @@ export function planPrompt(input: PlanInput, tools: TaskTool[], level = 0): stri
 Tools:
 - ${REPLY}: write a text or code, explain, rewrite, summarize pasted text, chat, or present the results
 ${tools.map((tool) => `- ${tool.id}: ${tool.purpose}`).join('\n')}
-- ${ASK}: ask for something needed that the message leaves out; "do" is the question`,
+- ${ASK}: only if no step can start without an answer from the user; "do" is the question`,
     `Examples:
 ${shown.map((example) => `Message: ${JSON.stringify(example.message)}\n${JSON.stringify({ ...(followUp ? { mode: 'independent' } : {}), steps: example.steps })}`).join('\n')}${shownFollowUps.map((example) => `\nMessage after the steps ${JSON.stringify(example.before)}: ${JSON.stringify(example.message)}\n${JSON.stringify({ mode: example.mode, steps: example.steps })}`).join('')}`,
     followUp
@@ -232,7 +238,7 @@ export function parsePlan(text: string, schema: Schema): Plan {
 }
 
 // These tools read one thing per call. With fewer steps than things named, the plan would skip some.
-export function separateInputs(plan: Plan, documents: LocalDocument[]): Plan {
+function separateInputs(plan: Plan, documents: LocalDocument[]): Plan {
   const named: Record<string, (text: string) => string[]> = {
     'github.read_file': repositories,
     'website.read': urls,
@@ -253,6 +259,103 @@ export function separateInputs(plan: Plan, documents: LocalDocument[]): Plan {
   return { ...plan, steps };
 }
 
+// Lookups that these other tools already do by themselves.
+const included: Record<string, string[]> = {
+  'datetime.now': ['date.calculate', 'date.convert', 'weather.forecast'],
+  'date.convert': ['date.calculate'],
+  'places.search': ['weather.forecast'],
+  'currency.rates': ['currency.convert'],
+  'web.search': ['weather.forecast', 'currency.convert', 'wikipedia.search', 'github.search'],
+};
+const wordsOf = (text: string) => text.toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+
+// Words that say nothing about what a step is for.
+const grammar = new Set(
+  'a an the this that it its is are be do does s of in on to for from and or then with me my i you your what which when how'.split(
+    ' ',
+  ),
+);
+const content = (text: string) => wordsOf(text).filter((word) => !grammar.has(word));
+
+// Small models like to prepare: find the city before its weather, or today's date before adding
+// to another one. Such a step costs time, can fail, and puts a wrong value within reach. An empty
+// "calculate" after the real sum may change the number once more. Both are dropped only if they
+// say nothing from the message that the other steps do not say.
+function withoutExtras(plan: Plan, request: string): Plan {
+  const asked = new Set(content(request));
+  const adds = (step: PlanStep, others: PlanStep[]) => {
+    const covered = new Set(others.flatMap((other) => wordsOf(other.do)));
+    return wordsOf(step.do).some((word) => asked.has(word) && !covered.has(word));
+  };
+  let steps = [...plan.steps];
+  for (const step of plan.steps) {
+    const others = steps.filter((other) => other !== step && other.tool !== REPLY);
+    if (!others.length) continue;
+    const drop = () => (steps = steps.filter((other) => other !== step));
+    // "Show the result" is what every reply does.
+    if (step.tool === REPLY) {
+      if (!adds(step, others)) drop();
+    } else if (step.tool.startsWith('file.')) {
+      // A file that nobody asked for.
+      if (!adds(step, others)) drop();
+    } else if (step.tool.startsWith('calculator.')) {
+      if (!numbers(step.do).length && !adds(step, others)) drop();
+    } else {
+      const different = others.filter((other) => other.tool !== step.tool);
+      const main = different.find((other) => included[step.tool]?.includes(other.tool));
+      if (!main) continue;
+      if (!adds(step, different)) drop();
+      else if (!adds(main, [step])) {
+        // The user's words ended up in the lookup, and the real step only describes itself.
+        steps = steps.map((other) => (other === main ? { ...main, do: step.do } : other));
+        drop();
+      }
+    }
+  }
+  return { ...plan, steps };
+}
+
+// The quantities in a text, with their percent signs, in a comparable form.
+const quantities = (text: string) =>
+  (text.replace(/(\d),(?=\d{3}\b)/g, '$1').match(/\d+(?:\.\d+)?\s*%?/g) || [])
+    .map((value) => `${parseFloat(value)}${value.includes('%') ? '%' : ''}`)
+    .sort()
+    .join(' ');
+
+// A sum split into steps can lose a number, use one twice, or turn "5.5% tax" into "add 5.5".
+// One calculation on the user's own sentence keeps them all, and the expression is checked
+// against it.
+function wholeCalculation(plan: Plan, request: string): Plan {
+  const working = plan.steps.filter((step) => step.tool !== REPLY);
+  if (
+    plan.mode !== 'independent' ||
+    !working.length ||
+    request.length > 400 ||
+    !working.every((step) => step.tool.startsWith('calculator.'))
+  )
+    return plan;
+  if (quantities(working.map((step) => step.do).join('\n')) === quantities(request)) return plan;
+  return { ...plan, steps: [{ do: request.trim(), tool: 'calculator.evaluate' }] };
+}
+
+// Corrections that need no second opinion from the model.
+export function settlePlan(plan: Plan, input: PlanInput): Plan {
+  const { request, documents, previous } = input;
+  // A question ends the task. If other steps can run, a tool that lacks an input asks for it.
+  const able = plan.steps.filter((step) => step.tool !== ASK);
+  const active = able.some((step) => step.tool !== REPLY) ? { ...plan, steps: able } : plan;
+  const settled = wholeCalculation(
+    withoutExtras(separateInputs(active, documents), request),
+    request,
+  );
+  const first = settled.steps.find((step) => step.tool !== REPLY);
+  // "Export that table": a plan that starts by saving has made nothing to save. It means the
+  // earlier result, unless the message names an attached file.
+  const saves = first && ['file.export_current', 'file.export_results'].includes(first.tool);
+  const names = documents.some((doc) => request.toLowerCase().includes(doc.name.toLowerCase()));
+  return saves && previous.length && !names ? { ...settled, mode: 'use_results' } : settled;
+}
+
 // What the plan visibly leaves out of the message. Code cannot judge a plan's meaning, but it can
 // notice that a number, a link, a file or an explicit command never reached any step.
 export function planGaps(plan: Plan, input: PlanInput): string[] {
@@ -261,7 +364,16 @@ export function planGaps(plan: Plan, input: PlanInput): string[] {
   const all = plan.steps.map((step) => step.do).join('\n');
   const working = plan.steps.filter((step) => step.tool !== REPLY);
   const forgotten = skippedReplaySteps(plan, input);
-  if (plan.steps.some((step) => step.tool === ASK)) return gaps;
+  const question = plan.steps.find((step) => step.tool === ASK);
+  if (question) {
+    // Handing the user's own words back is not a question they can answer.
+    const asked = content(request);
+    return content(question.do).every((word) => asked.includes(word))
+      ? [
+          `That question only repeats the message. Plan the steps that answer it, or use ${ASK} for one thing the message leaves out.`,
+        ]
+      : [];
+  }
   if (!plan.steps.length) return ['The plan has no steps.'];
   if (selectedGroup && !working.length)
     gaps.push(`The user selected the ${selectedGroup} tools. Use one of them.`);
@@ -273,6 +385,16 @@ export function planGaps(plan: Plan, input: PlanInput): string[] {
       (name) => !all.includes(name.replace(/^https?:\/\//i, '')),
     );
     if (lost.length) gaps.push(`No step mentions ${lost.slice(0, 4).join(', ')}.`);
+  }
+  // Searching is for things the user cannot name yet.
+  for (const [search, read, named] of [
+    ['web.search', 'website.read', urls],
+    ['github.search', 'github.read_file', repositories],
+  ] as const) {
+    const [name] = named(request);
+    if (name && !working.some((step) => step.tool === read))
+      if (working.some((step) => step.tool === search))
+        gaps.push(`${search} only finds other pages. To open ${name} itself, use ${read}.`);
   }
   if (forgotten.length)
     gaps.push(

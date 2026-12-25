@@ -73,6 +73,9 @@ export function repositories(text: string): string[] {
   const named = text.replace(urlPattern, ' ').match(/(?<![\w./-])[a-z\d][\w-]*\/[\w.-]*\w/gi) || [];
   return unique([...linked, ...named].map((name) => name.replace(/\.git$|\.$/, '')));
 }
+// "Times 5%" and "5% of it" mean that part. Any other percentage is added or taken off.
+export const takesPart = (text: string) =>
+  /(?:\bmultipl\w*(?:\s+\w+)?\s+by|\btimes|[*×])\s*[\d.,]+\s*%|%\s+of\b/i.test(text);
 // Digits the user typed as quantities, not parts of dates, links or identifiers.
 export function digits(text: string): number[] {
   const plain = text

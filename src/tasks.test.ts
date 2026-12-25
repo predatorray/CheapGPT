@@ -846,21 +846,25 @@ describe('model-directed work only', () => {
     expect(JSON.stringify(outcome.context)).not.toContain('STALE_RESULT');
   });
   it('asks once for a corrected plan when a requested value reached no step', async () => {
-    const steps = [{ do: 'Calculate 2 + 3', tool: 'calculator.evaluate' }];
-    const outcome = await task('Calculate 2 + 3, then multiply by 7', [
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(reply({ base: 'USD', date: '2026-10-30', rates: { CAD: 1.375 } })),
+    );
+    const steps = [{ do: 'Convert 4 USD to CAD', tool: 'currency.convert' }];
+    const outcome = await task('Convert 4 USD to CAD, then multiply by 7', [
       { action: 'plan', steps },
       {
         action: 'plan',
         steps: [...steps, { do: 'then multiply by 7', tool: 'calculator.adjust' }],
       },
-      { action: 'call', tool: 'calculator.evaluate', args: { expression: '2+3' } },
+      { action: 'call', tool: 'currency.convert', args: { amount: 4, from: 'USD', to: 'CAD' } },
       { action: 'call', tool: 'calculator.adjust', args: { operation: 'multiply', operand: 7 } },
     ]);
     expect(outcome.snapshot.status, outcome.snapshot.note).toBe('complete');
     expect(String(vi.mocked(outcome.session.prompt).mock.calls[1][0])).toContain(
       'No step mentions 7.',
     );
-    expect(outcome.snapshot.steps[1].result?.data).toMatchObject({ value: 35 });
+    expect(outcome.snapshot.steps[1].result?.data).toMatchObject({ value: 38.5 });
   });
   it('inherits the currency of a referenced result', async () => {
     vi.stubGlobal(
@@ -2044,6 +2048,31 @@ describe('attachments, repairs and evidence', () => {
     // The file itself is not a step, and its result is private.
     expect(outcome.snapshot.steps.map((step) => step.tool)).toEqual(['javascript.run']);
     expect(outcome.snapshot.steps[0].local).toBe(true);
+  });
+  it('reads \\b in code as a word boundary, not as the backspace that JSON makes of it', async () => {
+    const run = vi.spyOn(javascript, 'runJavaScript').mockResolvedValue({
+      tool: 'javascript',
+      summary: 'Counted',
+      sources: [],
+      data: { value: 2, logs: [] },
+    });
+    await task('Use JavaScript to count the words in "one two"', [
+      {
+        action: 'call',
+        tool: 'javascript.run',
+        args: { code: 'return "one two".match(/\b\\w+/g).length' },
+      },
+    ]);
+    expect(run.mock.calls.at(-1)![0]).toBe('return "one two".match(/\\b\\w+/g).length');
+  });
+  it('can take a percentage of the previous number, not only add or remove one', async () => {
+    const outcome = await task('Calculate 125 + 75, multiply by 15%, multiply by 3', [
+      { action: 'call', tool: 'calculator.evaluate', args: { expression: '125+75' } },
+      { action: 'call', tool: 'calculator.adjust', args: { operation: 'percent_of', operand: 15 } },
+      { action: 'call', tool: 'calculator.adjust', args: { operation: 'multiply', operand: 3 } },
+    ]);
+    expect(outcome.snapshot.status, outcome.snapshot.note).toBe('complete');
+    expect(outcome.snapshot.steps.at(-1)?.result?.data).toMatchObject({ value: 90 });
   });
   it('labels each result with its own step after a repaired one', async () => {
     const outcome = await task('Calculate 6 divided by 2, add 4', [

@@ -21,7 +21,7 @@ import {
   planGaps,
   planPrompt,
   planSchema,
-  separateInputs,
+  settlePlan,
   type Plan,
   type PlanInput,
 } from './planner';
@@ -254,7 +254,7 @@ export async function runTask(options: RunOptions): Promise<TaskOutcome> {
         let plan: Plan | undefined;
         let gaps: string[];
         try {
-          plan = separateInputs(parsePlan(text, schema), documents);
+          plan = settlePlan(parsePlan(text, schema), input);
           gaps = planGaps(plan, input);
         } catch (error) {
           gaps = [messageOf(error, 'The plan is not valid.')];
@@ -264,7 +264,7 @@ export async function runTask(options: RunOptions): Promise<TaskOutcome> {
           const retry = await followUp(
             `That plan has a problem. ${gaps.join(' ')} Write the whole corrected plan as JSON.`,
           );
-          const second = separateInputs(parsePlan(retry, schema), documents);
+          const second = settlePlan(parsePlan(retry, schema), input);
           if (!plan || planGaps(second, input).length < gaps.length) return second;
         } catch (error) {
           signal.throwIfAborted();
@@ -553,6 +553,9 @@ function resolveTool(id: string, ground: Grounding, useHistory: boolean): TaskTo
 function bindReferences(spec: TaskTool, raw: Arguments, steps: TaskStep[]) {
   const normalized = { tool: spec.id, args: structuredClone(raw) };
   normalized.args = normalizeArgumentReferences(normalized.args, spec.schema, steps) as Arguments;
+  if (spec.id === 'javascript.run' && typeof normalized.args.code === 'string')
+    // In JSON, "\b" is a backspace character. In code it can only mean a word boundary.
+    normalized.args.code = normalized.args.code.replaceAll('\b', '\\b');
   const inherited = new Set<string>();
   const rememberCurrency = (path: string) => {
     const data = steps.find((step) => step.id === path.split('.')[0])?.result?.data;
@@ -612,7 +615,8 @@ function report(
         tool: step.tool,
         step: purposes.get(step.id) ?? null,
         summary: step.result!.summary,
-        data: step.result?.data ?? null,
+        // The file itself is behind its button; its size and sources say nothing to the user.
+        data: step.result?.artifact ? null : (step.result?.data ?? null),
       })),
     },
   };

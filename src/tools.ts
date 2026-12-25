@@ -436,8 +436,17 @@ export async function runTool(
         country: place.country,
         latitude: place.latitude,
         longitude: place.longitude,
-        current: data.current,
-        daily: data.daily,
+        current: {
+          temperatureC: data.current.temperature_2m,
+          feelsLikeC: data.current.apparent_temperature,
+          windKmh: data.current.wind_speed_10m,
+        },
+        days: data.daily.time.map((date, i) => ({
+          date,
+          minC: data.daily.temperature_2m_min[i],
+          maxC: data.daily.temperature_2m_max[i],
+          rainChancePercent: data.daily.precipitation_probability_max[i] ?? null,
+        })),
       },
       summary: `Weather in ${place.name}, ${place.country}. A forecast, not a promise.`,
       sources: [
@@ -503,6 +512,8 @@ export async function runTool(
       throw new Error('The rate provider returned a different base currency. Please try again.');
     const rate = conversion.from === conversion.to ? 1 : data.rates?.[conversion.to];
     const answer = calculateCurrencyConversion(conversion, rate);
+    // 125 × 1.4364 is 179.54999999999998 in floating point, which reads as 179.54.
+    const convertedAmount = Number((conversion.amount * rate).toPrecision(15));
     return {
       tool,
       data: {
@@ -510,7 +521,7 @@ export async function runTool(
         from: conversion.from,
         to: conversion.to,
         rate,
-        convertedAmount: conversion.amount * rate,
+        convertedAmount,
         date: data.date,
       },
       summary: `${answer}. Reference rates for ${data.date}.`,
@@ -518,7 +529,7 @@ export async function runTool(
         {
           title: answer,
           url: 'https://frankfurter.dev/',
-          detail: `Calculated locally: ${conversion.amount} × ${rate} = ${conversion.amount * rate} ${conversion.to}.\nRate: 1 ${conversion.from} = ${rate} ${conversion.to}. As of ${data.date}.\nFrankfurter daily reference rates; rounded to the target currency’s standard minor units. Bank fees and spreads are excluded.`,
+          detail: `Calculated locally: ${conversion.amount} × ${rate} = ${convertedAmount} ${conversion.to}.\nRate: 1 ${conversion.from} = ${rate} ${conversion.to}. As of ${data.date}.\nFrankfurter daily reference rates; rounded to the target currency’s standard minor units. Bank fees and spreads are excluded.`,
         },
       ],
     };

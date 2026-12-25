@@ -14,14 +14,9 @@ declare global {
   }
 }
 
-export function installLanguageModel(options: {
-  server: string;
-  slowdown: number;
-  honorSamplingMode: boolean;
-}) {
-  // CPU inference is slower than the GPU the app's deadlines assume. Stretch only
-  // long timers and slow the clock equally, so deadline logic stays consistent.
-  const { slowdown } = options;
+// CPU inference is slower than the GPU the app's deadlines assume. Stretch only
+// long timers and slow the clock equally, so deadline logic stays consistent.
+export function stretchDeadlines(slowdown: number) {
   const started = Date.now();
   const realNow = Date.now.bind(Date);
   const realTimer = window.setTimeout.bind(window);
@@ -31,7 +26,85 @@ export function installLanguageModel(options: {
   window.setTimeout = ((task: () => void, ms?: number, ...args: unknown[]) =>
     realTimer(task, stretch(ms), ...args)) as typeof window.setTimeout;
   AbortSignal.timeout = (ms) => realTimeout(stretch(ms));
+}
 
+// Records what Chrome's own model is asked and answers, without changing either.
+export function recordLanguageModel() {
+  const calls: ModelCall[] = (window.evalCalls = []);
+  const Model = window.LanguageModel as unknown as {
+    create(options?: { initialPrompts?: Turn[] }): Promise<Session>;
+    prototype: Session;
+  };
+  type Turn = { role: string; content: string };
+  type Session = {
+    contextUsage: number;
+    clone(options?: object): Promise<Session>;
+    measureContextUsage(input: unknown, options?: object): Promise<number>;
+    prompt(input: unknown, options?: { responseConstraint?: object }): Promise<string>;
+    promptStreaming(input: unknown, options?: object): ReadableStream<string>;
+  };
+  const histories = new WeakMap<Session, Turn[]>();
+  const { create } = Model;
+  const { clone, prompt, promptStreaming, measureContextUsage } = Model.prototype;
+  const begin = async (session: Session, input: unknown, constrained: boolean) => {
+    const turns = [
+      ...(histories.get(session) || []),
+      ...(typeof input === 'string' ? [{ role: 'user', content: input }] : (input as Turn[])),
+    ];
+    const inputTokens =
+      session.contextUsage + (await measureContextUsage.call(session, input).catch(() => 0));
+    const started = performance.now();
+    return (output: string) => {
+      histories.set(session, [...turns, { role: 'assistant', content: output }]);
+      calls.push({
+        prompt: turns.map((turn) => `[${turn.role}] ${turn.content}`).join('\n'),
+        output,
+        inputTokens,
+        outputTokens: Math.max(0, session.contextUsage - inputTokens),
+        milliseconds: Math.round(performance.now() - started),
+        constrained,
+      });
+    };
+  };
+  Model.create = async (options = {}) => {
+    const session = await create.call(Model, options);
+    histories.set(session, options.initialPrompts || []);
+    return session;
+  };
+  Model.prototype.clone = async function (options) {
+    const copy = await clone.call(this, options);
+    histories.set(copy, histories.get(this) || []);
+    return copy;
+  };
+  Model.prototype.prompt = async function (input, options) {
+    const end = await begin(this, input, Boolean(options?.responseConstraint));
+    try {
+      const output = await prompt.call(this, input, options);
+      end(output);
+      return output;
+    } catch (error) {
+      end(`(${error})`);
+      throw error;
+    }
+  };
+  Model.prototype.promptStreaming = function (input, options) {
+    const finish = begin(this, input, false);
+    let output = '';
+    return promptStreaming.call(this, input, options).pipeThrough(
+      new TransformStream<string, string>({
+        transform(chunk, controller) {
+          output += chunk;
+          controller.enqueue(chunk);
+        },
+        async flush() {
+          (await finish)(output);
+        },
+      }),
+    );
+  };
+}
+
+export function installLanguageModel(options: { server: string; honorSamplingMode: boolean }) {
   type Turn = { role: string; content: string };
   const calls: ModelCall[] = (window.evalCalls = []);
   const contextWindow = 9216;

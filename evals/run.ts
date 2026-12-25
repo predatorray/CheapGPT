@@ -3,18 +3,19 @@ import { chromium } from '@playwright/test';
 import type { Page, Route } from '@playwright/test';
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
-import { installLanguageModel } from './language-model.ts';
-import { scenarios } from './scenarios.ts';
+import { installLanguageModel, recordLanguageModel, stretchDeadlines } from './language-model.ts';
+import { readableReply, scenarios } from './scenarios.ts';
 import type { Outcome, Scenario } from './scenarios.ts';
 
 const { values: flags } = parseArgs({
   options: {
     app: { type: 'string', default: 'http://127.0.0.1:5173' },
     server: { type: 'string', default: 'http://127.0.0.1:8080' },
+    chrome: { type: 'string', default: '' },
     only: { type: 'string', default: '' },
     set: { type: 'string', default: '' },
     repeat: { type: 'string', default: '1' },
-    slowdown: { type: 'string', default: '6' },
+    slowdown: { type: 'string', default: '' },
     out: { type: 'string', default: '' },
     'sampling-mode': { type: 'boolean', default: false },
     verbose: { type: 'boolean', default: false },
@@ -147,22 +148,44 @@ async function send(page: Page, text: string) {
   await page.getByRole('button', { name: 'Send message' }).waitFor({ timeout: 1_500_000 });
 }
 
-const browser = await chromium.launch(
-  process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH } : {},
-);
-async function play(scenario: Scenario) {
-  const context = await browser.newContext({ timezoneId: 'America/Vancouver', locale: 'en-US' });
+// With --chrome, use the built-in model of a Chrome that is already running.
+const native = Boolean(flags.chrome);
+const slowdown = Number(flags.slowdown || (native ? 1 : 6));
+const browser = native
+  ? await chromium.connectOverCDP(flags.chrome)
+  : await chromium.launch(
+      process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH } : {},
+    );
+async function openPage() {
+  if (!native) {
+    const context = await browser.newContext({ timezoneId: 'America/Vancouver', locale: 'en-US' });
+    return { page: await context.newPage(), close: () => context.close() };
+  }
+  // The built-in model needs the regular profile, so clear the app's data instead.
+  const context = browser.contexts()[0];
   const page = await context.newPage();
+  const devtools = await context.newCDPSession(page);
+  await devtools.send('Emulation.setTimezoneOverride', { timezoneId: 'America/Vancouver' });
+  await page.addInitScript(() => {
+    if (!sessionStorage.getItem('eval')) localStorage.clear();
+    sessionStorage.setItem('eval', '1');
+  });
+  return { page, close: () => page.close() };
+}
+async function play(scenario: Scenario) {
+  const { page, close } = await openPage();
   const requests: string[] = [];
   await page.route('https://**/*', (route) => {
     requests.push(route.request().url());
     return provider(route);
   });
-  await page.addInitScript(installLanguageModel, {
-    server: flags.server,
-    slowdown: Number(flags.slowdown),
-    honorSamplingMode: flags['sampling-mode'],
-  });
+  if (slowdown !== 1) await page.addInitScript(stretchDeadlines, slowdown);
+  if (native) await page.addInitScript(recordLanguageModel);
+  else
+    await page.addInitScript(installLanguageModel, {
+      server: flags.server,
+      honorSamplingMode: flags['sampling-mode'],
+    });
   if (scenario.memory)
     await page.addInitScript((entries) => {
       if (!localStorage.getItem('cheapgpt.memory.v1'))
@@ -195,7 +218,7 @@ async function play(scenario: Scenario) {
     };
     return outcome;
   } finally {
-    await context.close();
+    await close();
   }
 }
 
@@ -207,7 +230,9 @@ for (const scenario of selected)
     let problems: string[];
     try {
       outcome = await play(scenario);
-      problems = scenario.check(outcome).filter((p): p is string => Boolean(p));
+      problems = [...scenario.check(outcome), readableReply(outcome)].filter((p): p is string =>
+        Boolean(p),
+      );
     } catch (error) {
       problems = [`run failed: ${error instanceof Error ? error.message.split('\n')[0] : error}`];
     }

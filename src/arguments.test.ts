@@ -171,6 +171,73 @@ describe('checking arguments against the step', () => {
     expect(filter(5)).toBeUndefined();
     expect(filter(10)).toContain('not in the request');
   });
+  it('questions a formula that is only the percentage itself', () => {
+    const bill = 'The bill was 48.20. How much is it with 15% tax?';
+    const evaluate = (expression: string, step = bill) =>
+      problem('calculator.evaluate', { expression }, step);
+    expect(evaluate('15/100*48.20')).toContain('only the 15% itself');
+    expect(evaluate('48.20*(1+15/100)')).toBeUndefined();
+    expect(evaluate('48.20*1.15')).toBeUndefined();
+    expect(evaluate('15/100*80', 'What is 15% of 80?')).toBeUndefined();
+    // The example shows the same kind of question as the step.
+    const prompt = (step: string) =>
+      argumentPrompt(tool('calculator.evaluate'), { type: 'object' }, step, ground(step));
+    expect(prompt(bill)).toContain('250*(1+30/100)');
+    expect(prompt('What is 15% of 80?')).toContain('30/100*250');
+  });
+  it('offers only the percentage operations that the step can mean', () => {
+    const results = [done('r1', 'calculator.evaluate', { value: 200 })];
+    const operations = (step: string) =>
+      narrowArguments(tool('calculator.adjust'), step, ground(step, { results })).schema.properties!
+        .operation.enum;
+    expect(operations('add 12% tax')).toEqual(['add_percent', 'subtract_percent']);
+    expect(operations('increase it by 12%')).toEqual(['add_percent', 'subtract_percent']);
+    for (const step of ['multiply by 15%', '* 15%', 'take 15% of that'])
+      expect(operations(step)).toEqual(['percent_of']);
+    expect(operations('multiply by 15')).toEqual(['add', 'subtract', 'multiply', 'divide']);
+  });
+  it('uses the date the user wrote before a looked-up one', () => {
+    const request = 'Add 7 days to 2026-10-30, then show it in Madrid';
+    const now = done('r1', 'datetime.now', { instant: '2026-12-25T16:53:52.563Z' });
+    const starts = (step: string, id: string, key: string, results: TaskStep[]) =>
+      narrowArguments(tool(id), step, ground(request, { results })).schema.properties![key].enum;
+    expect(starts('Add 7 days', 'date.calculate', 'start', [now])).toEqual(['2026-10-30']);
+    const added = done(
+      'r2',
+      'date.calculate',
+      { instant: '2026-11-06T00:00:00.000Z' },
+      { start: '2026-10-30', amount: 7, unit: 'days' },
+    );
+    expect(starts('show it in Madrid', 'date.convert', 'instant', [added])).toEqual([
+      '2026-11-06T00:00:00.000Z',
+    ]);
+  });
+  it('rejects code that uses a result id or returns nothing', () => {
+    const results = [done('r1', 'currency.convert', { value: 5 })];
+    const run = (args: Record<string, Json>) =>
+      problem('javascript.run', args, 'double it', { results });
+    expect(run({ code: 'return r1.value * 2' })).toContain('Set input');
+    expect(run({ code: 'return r1.value * 2', input: { $ref: 'r1.value' } })).toContain(
+      'use input',
+    );
+    expect(run({ code: 'const r1 = {value: 5}; return r1.value * 2' })).toBeUndefined();
+    expect(run({ code: 'return input * 2', input: { $ref: 'r1.value' } })).toBeUndefined();
+    expect(run({ code: 'const x = input * 2;', input: 5 })).toContain('return');
+    expect(run({ code: 'console.log(5 * 2)' })).toBeUndefined();
+  });
+  it('leaves out the earlier versions of a table from a CSV export', () => {
+    const table = { table: { columns: ['Item'], rows: [['Tape']] } };
+    const results = [
+      done('r1', 'table.query', table, { source: 'stock.csv' }),
+      done('r2', 'table.query', table, { source: 'r1.table' }),
+      done('r3', 'currency.convert', { value: 5 }),
+    ];
+    const ids = (step: string) =>
+      narrowArguments(tool('file.export_results'), step, ground(step, { results })).schema
+        .properties!.resultIds.items!.enum;
+    expect(ids('export as CSV')).toEqual(['r2', 'r3']);
+    expect(ids('export everything as JSON')).toEqual(['r1', 'r2', 'r3']);
+  });
   it('rejects a selection that drops the total it just asked for', () => {
     const total = (select?: string[]) =>
       problem(

@@ -55,6 +55,10 @@ const expenses = 'Team,Item,Amount\nA,Tape,12\nB,Pens,4\nA,Paper,8\nC,Desk,150';
 const meeting =
   'Maya owns the pilot launch. The deadline is Friday. Sam will prepare the budget. The team agreed to delay the redesign.';
 
+// No scenario asks for JSON in the reply itself, so a reply that shows some is a failure.
+export const readableReply = (o: Outcome) =>
+  /```json|\{\s*"[^"\n]+"\s*:/.test(o.reply) ? 'reply shows raw JSON' : undefined;
+
 export const scenarios: Scenario[] = [
   // The published README prompts.
   {
@@ -219,6 +223,12 @@ export const scenarios: Scenario[] = [
     set: 'tasks',
     messages: ['What’s my IP address?'],
     check: (o) => [needs(o, 'ip.lookup'), says(o, /203\.0\.113\.10/)],
+  },
+  {
+    id: 'bill-tax',
+    set: 'tasks',
+    messages: ['My phone bill was 48.20. How much is it with 15% tax?'],
+    check: (o) => [valueNear(o, 55.43), says(o, /55\.43/)],
   },
   {
     id: 'arithmetic-chain',
