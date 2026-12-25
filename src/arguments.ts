@@ -249,6 +249,12 @@ export function narrowArguments(spec: TaskTool, step: string, ground: Grounding)
     if (limits.length) props.limit = { type: 'integer', enum: limits };
     else delete props.limit;
   }
+  const file = spec.id === 'javascript.run' ? namedFile(step, ground) : undefined;
+  if (file) {
+    // A step about one file always gets that file, not only its name.
+    props.input = reference([`${file.id}.${file.part}`]);
+    schema.required = ['code', 'input'];
+  }
   if (props.format?.enum) {
     const named = (props.format.enum as string[]).filter((format) => mentions(step, format));
     if (named.length === 1) props.format.enum = named;
@@ -262,6 +268,19 @@ export function narrowArguments(spec: TaskTool, step: string, ground: Grounding)
   return { schema, missing, only: missing ? undefined : singleChoice(schema) };
 }
 
+// The one attached file a step names, as a result the code can receive.
+function namedFile(step: string, ground: Grounding) {
+  const named = ground.documents.filter((doc) =>
+    step.toLowerCase().includes(doc.name.toLowerCase()),
+  );
+  const name = named.length === 1 ? named[0].name : undefined;
+  const file = ground.results.find(
+    (item) => isRecord(item.result?.data) && item.result.data.name === name,
+  );
+  if (!name || !file) return undefined;
+  const hasTable = isRecord(file.result!.data) && Boolean(file.result!.data.table);
+  return { id: file.id, name, part: hasTable ? 'table' : 'text' };
+}
 // A number, or a word that occurs in the table's own cells.
 function hasFilterValue(ground: Grounding): boolean {
   if (numbers(ground.text).length || /["“”'][^"“”']+["“”']/.test(ground.text)) return true;
@@ -332,17 +351,20 @@ export function argumentProblem(
         `The expression does not use ${lost.join(' and ')} from this step. Use every number the step needs.`,
       );
   }
-  if (spec.id === 'javascript.run' && args.input === undefined) {
+  if (spec.id === 'javascript.run') {
     // Code that only knows a file's name works on the name, not on the file.
-    const name = ground.documents.find((doc) =>
-      `${step}\n${args.code}`.toLowerCase().includes(doc.name.toLowerCase()),
-    )?.name;
-    const file = ground.results.find(
-      (item) => isRecord(item.result?.data) && item.result.data.name === name,
-    );
-    if (name && file)
+    const code = String(args.code);
+    const name = namedFile(step, ground)?.name;
+    if (name && !/\binput\b/.test(code) && code.toLowerCase().includes(name.toLowerCase()))
       return wrong(
-        `The code cannot open ${name}. Set input to {"$ref":"${file.id}.${isRecord(file.result?.data) && file.result.data.table ? 'table' : 'text'}"} and use the variable input in the code.`,
+        `The code cannot open ${name}. The variable input already holds its content: use input in the code.`,
+      );
+  }
+  if (spec.id === 'table.query' && isRecord(args.aggregate) && Array.isArray(args.select)) {
+    const { column, operation } = args.aggregate;
+    if (column ? !args.select.includes(column) : operation === 'count')
+      return wrong(
+        `select would drop the ${operation} that was just calculated. Leave select out.`,
       );
   }
   if (spec.id === 'date.calculate' && typeof args.amount === 'number') {

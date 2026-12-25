@@ -138,8 +138,15 @@ describe('checking arguments against the step', () => {
     const results = [done('a1', 'documents.read', { name: 'notes.txt', text: 'one two' })];
     const run = (args: Record<string, Json>) =>
       problem('javascript.run', args, 'count the words in notes.txt', { documents, results });
-    expect(run({ code: 'return "notes.txt".length' })).toContain('{"$ref":"a1.text"}');
+    expect(run({ code: 'return "notes.txt".length' })).toContain('use input');
     expect(run({ code: 'return input.length', input: { $ref: 'a1.text' } })).toBeUndefined();
+    const { schema } = narrowArguments(
+      tool('javascript.run'),
+      'count the words in notes.txt',
+      ground('count the words in notes.txt', { documents, results }),
+    );
+    expect(schema.required).toContain('input');
+    expect(schema.properties!.input.properties!.$ref.enum).toEqual(['a1.text']);
   });
   it('only suspects what it cannot prove', () => {
     const certain = (expression: string, step: string) =>
@@ -163,6 +170,22 @@ describe('checking arguments against the step', () => {
       );
     expect(filter(5)).toBeUndefined();
     expect(filter(10)).toContain('not in the request');
+  });
+  it('rejects a selection that drops the total it just asked for', () => {
+    const total = (select?: string[]) =>
+      problem(
+        'table.query',
+        {
+          source: 'stock.csv',
+          aggregate: { operation: 'sum', column: 'Stock', groupBy: 'Item' },
+          ...(select ? { select } : {}),
+        },
+        'Total Stock per Item',
+        { documents: [csv] },
+      );
+    expect(total(['Item'])).toContain('Leave select out');
+    expect(total(['Item', 'Stock'])).toBeUndefined();
+    expect(total()).toBeUndefined();
   });
   it('rejects a calendar event that ends before it starts, and broken JSON', () => {
     const event = { title: 'x', start: '2026-11-02T10:00:00Z', end: '2026-11-02T09:00:00Z' };

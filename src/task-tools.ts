@@ -248,7 +248,7 @@ export const taskTools: TaskTool[] = [
   {
     id: 'table.query',
     group: 'table',
-    purpose: 'filter, sort, total, average or count the rows of a CSV table',
+    purpose: 'work with the rows of a CSV table, such as sort, filter, total or count them',
     description:
       'Applies filter, then aggregate, then sort, then select, then limit to one table. Include only what this step asks for. A total "by" or "per" a column is aggregate with groupBy.',
     example: {
@@ -289,7 +289,7 @@ export const taskTools: TaskTool[] = [
     purpose:
       'run a small program to count things, process text or data, or compute what other tools cannot; not for only writing code',
     description:
-      'code is the body of a synchronous function and must end with return. The variable input already holds the input argument: never declare it. No browser, network, imports, timers or async. Return { table: { columns: [...], rows: [[...]] } } to produce a table.',
+      'code is the body of a synchronous function and must end with return. The variable input already holds the input argument: never declare it. No browser, network, imports, timers or async. Return only the answer the step asks for; when that is a table, return { table: { columns: [...], rows: [[...]] } }.',
     example: {
       step: 'count the vowels in banana',
       args: {

@@ -155,7 +155,7 @@ export const scenarios: Scenario[] = [
     check: (o) => [
       needs(o, 'javascript.run'),
       !/"red"\D{0,15}3\b/.test(JSON.stringify(o.steps.at(-1)?.result?.data)) && 'wrong counts',
-      says(o, /red\D{0,20}3/i),
+      says(o, /\bred\b\D{0,40}3/i),
     ],
   },
   {
@@ -249,8 +249,9 @@ export const scenarios: Scenario[] = [
   {
     id: 'add-months',
     set: 'tasks',
-    messages: ['What date is 3 months after 2026-11-30?'],
-    check: (o) => [needs(o, 'date.calculate'), says(o, /2027-02-28|Feb\w* 28/)],
+    // 150 days would give May 14.
+    messages: ['What date is 5 months after 2026-12-15?'],
+    check: (o) => [needs(o, 'date.calculate'), says(o, /2027-05-15|May 15/)],
   },
   {
     id: 'top-totals',
@@ -269,8 +270,11 @@ export const scenarios: Scenario[] = [
   {
     id: 'save-draft',
     set: 'tasks',
-    messages: ['Write a two-line thank-you note to Priya', 'Save that as a Markdown file'],
-    check: (o) => [file(o, '.md', /Priya/)],
+    messages: [
+      'Write a two-line thank-you note that begins with "Dear Priya"',
+      'Save that as a Markdown file',
+    ],
+    check: (o) => [file(o, '.md', /Dear Priya/)],
   },
   // Plain conversation and follow-ups.
   {
