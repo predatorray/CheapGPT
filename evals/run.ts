@@ -139,7 +139,11 @@ async function provider(route: Route) {
 async function send(page: Page, text: string) {
   await page.getByRole('textbox', { name: 'Message CheapGPT' }).fill(text);
   await page.getByRole('button', { name: 'Send message' }).click();
-  await page.getByRole('button', { name: 'Stop generating' }).waitFor({ timeout: 5000 });
+  // A message the app refuses at once never shows this button, which is an outcome to record.
+  await page
+    .getByRole('button', { name: 'Stop generating' })
+    .waitFor({ timeout: 5000 })
+    .catch(() => {});
   await page.getByRole('button', { name: 'Send message' }).waitFor({ timeout: 1_500_000 });
 }
 

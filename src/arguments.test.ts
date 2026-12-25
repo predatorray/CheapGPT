@@ -115,7 +115,7 @@ describe('narrowing a tool to what exists', () => {
 
 describe('checking arguments against the step', () => {
   const problem = (id: string, args: Record<string, Json>, step: string, extra = {}) =>
-    argumentProblem(tool(id), args, step, ground(step, extra));
+    argumentProblem(tool(id), args, step, ground(step, extra))?.message;
   it('catches a percentage written as a plain number', () => {
     const evaluate = (expression: string, step: string) =>
       problem('calculator.evaluate', { expression }, step);
@@ -140,6 +140,12 @@ describe('checking arguments against the step', () => {
       problem('javascript.run', args, 'count the words in notes.txt', { documents, results });
     expect(run({ code: 'return "notes.txt".length' })).toContain('{"$ref":"a1.text"}');
     expect(run({ code: 'return input.length', input: { $ref: 'a1.text' } })).toBeUndefined();
+  });
+  it('only suspects what it cannot prove', () => {
+    const certain = (expression: string, step: string) =>
+      argumentProblem(tool('calculator.evaluate'), { expression }, step, ground(step))?.certain;
+    expect(certain('15 * 80', '15% of 80')).toBe(true);
+    expect(certain('4 * 5', 'the area of room 2, which is 4 by 5')).toBe(false);
   });
   it('checks date amounts, including weeks given as days', () => {
     const add = (amount: number, unit: string) =>

@@ -294,17 +294,26 @@ function singleChoice(schema: Schema): Arguments | undefined {
   return args;
 }
 
-// A problem that code can prove from the step's own words, phrased as a repair instruction.
+// A contradiction between the arguments and the step's own words, phrased as a repair instruction.
+// `certain` marks the ones code can prove. The others give way when the model insists.
+export interface Problem {
+  message: string;
+  certain: boolean;
+}
 export function argumentProblem(
   spec: TaskTool,
   args: Arguments,
   step: string,
   ground: Grounding,
-): string | undefined {
+): Problem | undefined {
+  const wrong = (message: string): Problem => ({ message, certain: true });
+  const doubtful = (message: string): Problem => ({ message, certain: false });
   if (spec.id === 'calculator.evaluate' && typeof args.expression === 'string') {
     const expression = args.expression.replace(/(\d),(?=\d{3}\b)/g, '$1').replace(/\s+/g, '');
     if (/[+-]\d+(?:\.\d+)?%/.test(expression))
-      return 'N% is just N/100. To add N% to X write X*(1+N/100); to take N% off X write X*(1-N/100).';
+      return wrong(
+        'N% is just N/100. To add N% to X write X*(1+N/100); to take N% off X write X*(1-N/100).',
+      );
     const used = (expression.match(/\d+(?:\.\d+)?/g) || []).map(Number);
     const near = (value: number) => used.some((item) => Math.abs(item - value) < 1e-9);
     const rates = percentages(step);
@@ -313,12 +322,15 @@ export function argumentProblem(
         new RegExp(`(?<![\\d.])${String(rate).replace('.', '\\.')}(?:%|\\)?/100(?!\\d))`).test(
           expression,
         ) || [rate / 100, 1 + rate / 100, 1 - rate / 100].some(near);
-      if (!written) return `Write ${rate}% as ${rate}/100 in the expression.`;
+      if (!written) return wrong(`Write ${rate}% as ${rate}/100 in the expression.`);
     }
     const lost = digits(step).filter(
       (value) => !rates.includes(Math.abs(value)) && !near(Math.abs(value)),
     );
-    if (lost.length) return `The expression must use ${lost.join(' and ')} from this step.`;
+    if (lost.length)
+      return doubtful(
+        `The expression does not use ${lost.join(' and ')} from this step. Use every number the step needs.`,
+      );
   }
   if (spec.id === 'javascript.run' && args.input === undefined) {
     // Code that only knows a file's name works on the name, not on the file.
@@ -329,16 +341,18 @@ export function argumentProblem(
       (item) => isRecord(item.result?.data) && item.result.data.name === name,
     );
     if (name && file)
-      return `The code cannot open ${name}. Set input to {"$ref":"${file.id}.${isRecord(file.result?.data) && file.result.data.table ? 'table' : 'text'}"} and use the variable input in the code.`;
+      return wrong(
+        `The code cannot open ${name}. Set input to {"$ref":"${file.id}.${isRecord(file.result?.data) && file.result.data.table ? 'table' : 'text'}"} and use the variable input in the code.`,
+      );
   }
   if (spec.id === 'date.calculate' && typeof args.amount === 'number') {
     const stated = numbers(step);
     const amount = Math.abs(args.amount);
     if (stated.length && !stated.some((n) => [1, 7, 24, 60, 1440].some((k) => n * k === amount)))
-      return `The step says ${stated.join(', ')}. amount must be that number, times 7 for weeks.`;
+      return doubtful(`The step says ${stated.join(', ')}. amount must be that number.`);
   }
   if (spec.id === 'currency.convert' && args.from === args.to)
-    return 'from and to must be different currencies.';
+    return wrong('from and to must be different currencies.');
   if (spec.id === 'file.create') {
     try {
       if (args.format === 'json' && typeof args.text === 'string') JSON.parse(args.text);
@@ -346,22 +360,24 @@ export function argumentProblem(
         const [start, end] = [args.data.start, args.data.end].map(
           (at) => +parseInstant(String(at)),
         );
-        if (end <= start) return 'end must be after start.';
+        if (end <= start) return wrong('end must be after start.');
       }
     } catch (error) {
-      return error instanceof Error ? error.message : 'The file content is not valid.';
+      return wrong(error instanceof Error ? error.message : 'The file content is not valid.');
     }
   }
   if (spec.id === 'table.query' && isRecord(args.filter)) {
     const value = String(args.filter.value ?? '').toLowerCase();
-    if (!value) return 'The request names no value to filter by. Leave filter out.';
+    if (!value) return wrong('The request names no value to filter by. Leave filter out.');
     if (
       !ground.text
         .toLowerCase()
         .replace(/(\d),(?=\d{3}\b)/g, '$1')
         .includes(value)
     )
-      return `"${args.filter.value}" is not in the request. Copy the filter value from it, or leave filter out.`;
+      return wrong(
+        `"${args.filter.value}" is not in the request. Copy the filter value from it, or leave filter out.`,
+      );
   }
   return undefined;
 }

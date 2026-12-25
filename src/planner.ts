@@ -32,6 +32,8 @@ export interface PlanInput {
   // Completed results of earlier messages, already numbered p1, p2, …
   previous: TaskStep[];
   earlier: EarlierRound[];
+  // The message ends with the user's answer to a question, which may also change the subject.
+  clarified?: boolean;
   selectedGroup?: string;
   maxSteps: number;
 }
@@ -263,7 +265,8 @@ export function planGaps(plan: Plan, input: PlanInput): string[] {
     ],
     ['conversation.rename', requestsRename(request)],
   ] as const)
-    if (wanted && !uses(tool)) gaps.push(`The user asked for this directly: use ${tool}.`);
+    if (wanted && !input.clarified && !uses(tool))
+      gaps.push(`The user asked for this directly: use ${tool}.`);
   if (
     /\b(?:export|download)\b/i.test(request) &&
     !plan.steps.some((step) => step.tool.startsWith('file.'))

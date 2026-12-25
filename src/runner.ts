@@ -141,9 +141,8 @@ export async function runTask(options: RunOptions): Promise<TaskOutcome> {
   const taskModel: ModelSession = model;
   const pending = [...messages].reverse().find((message) => message.role === 'assistant')?.task;
   const clarified = pending?.status === 'clarify';
-  const request = clarified
-    ? `${pending.intent?.request || pending.goal}\nUser clarification: ${options.goal}`
-    : options.goal;
+  // The answer to a question completes the message that led to it: both are the user's words.
+  const request = clarified ? `${pending.goal}\nUser clarification: ${options.goal}` : options.goal;
   const maxCalls = Math.min(6, Math.max(1, options.maxCalls ?? 6));
   const budget = options.timeoutMs ?? 180_000;
   const deadline = Date.now() + budget;
@@ -220,14 +219,21 @@ export async function runTask(options: RunOptions): Promise<TaskOutcome> {
       const ask = (text: string) => {
         snapshot.planningCalls = (snapshot.planningCalls || 0) + 1;
         emit();
-        return withTimeout(sessionSignal, decisionTimeout, (limit) =>
-          session.prompt(text, {
-            signal: limit,
-            ...(schema
-              ? { omitResponseConstraintInput: true, responseConstraint: constraint(schema) }
-              : {}),
-          }),
-        );
+        return withTimeout(sessionSignal, decisionTimeout, async (limit) => {
+          if (!schema) return session.prompt(text, { signal: limit });
+          try {
+            return await session.prompt(text, {
+              signal: limit,
+              omitResponseConstraintInput: true,
+              responseConstraint: constraint(schema),
+            });
+          } catch (error) {
+            // Browsers differ in the schemas they can enforce. The prompt describes the format
+            // too, and the answer is validated either way.
+            if ((error as Error | undefined)?.name !== 'NotSupportedError') throw error;
+            return session.prompt(text, { signal: limit });
+          }
+        });
       };
       return accept(await ask(prompt), ask);
     });
@@ -294,7 +300,7 @@ export async function runTask(options: RunOptions): Promise<TaskOutcome> {
     guardLookup({
       call,
       raw: normalized,
-      request: options.goal,
+      request,
       userText,
       documents,
       steps: [...attached, ...visible()],
@@ -326,7 +332,7 @@ export async function runTask(options: RunOptions): Promise<TaskOutcome> {
     try {
       const result = await bounded(
         executeTaskTool(call.tool, call.args, {
-          request: options.goal,
+          request,
           documents,
           model: taskModel,
           signal,
@@ -369,6 +375,7 @@ export async function runTask(options: RunOptions): Promise<TaskOutcome> {
         }),
       schema,
       async (text, followUp) => {
+        let doubted: string | undefined;
         for (;;) {
           let args: Arguments | undefined;
           const before = snapshot.steps.length;
@@ -376,7 +383,11 @@ export async function runTask(options: RunOptions): Promise<TaskOutcome> {
             args = parseJson(text) as Arguments;
             validate(schema, args);
             const problem = argumentProblem(spec, args, purpose, ground);
-            if (problem) throw new Error(problem);
+            const given = canonical(args);
+            if (problem && (problem.certain || given !== doubted)) {
+              doubted = given;
+              throw new Error(problem.message);
+            }
             if (spec.group === 'calculator') args.label ||= purpose.slice(0, 80);
             const step = await execute(spec, args, purpose);
             if (step.status === 'error') throw new Error(step.error);
@@ -406,7 +417,8 @@ export async function runTask(options: RunOptions): Promise<TaskOutcome> {
       request,
       documents,
       previous,
-      earlier: clarified ? [] : earlierRounds(messages),
+      earlier: earlierRounds(messages),
+      clarified,
       selectedGroup: options.selectedGroup,
       maxSteps: maxCalls + 1,
     };
@@ -462,7 +474,7 @@ export async function runTask(options: RunOptions): Promise<TaskOutcome> {
     for (const [index, item] of work.entries()) {
       signal.throwIfAborted();
       const ground: Grounding = {
-        request: options.goal,
+        request,
         text,
         documents,
         results: visible().filter((step) => step.status === 'done'),

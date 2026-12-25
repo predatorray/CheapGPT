@@ -111,9 +111,9 @@ export const taskTools: TaskTool[] = [
   {
     id: 'date.calculate',
     group: 'date_math',
-    purpose: 'add or subtract days, hours or minutes from a date',
+    purpose: 'add or subtract days, weeks, months, years, hours or minutes from a date',
     description:
-      'Adds elapsed time to a date (YYYY-MM-DD) or a date-time with a UTC offset. Use a negative amount to go back. One week is 7 days. Not business days.',
+      'Adds elapsed time to a date (YYYY-MM-DD) or a date-time with a UTC offset. Use a negative amount to go back. Not business days.',
     example: {
       step: 'what date is 3 days before 2027-01-15',
       args: { start: '2027-01-15', amount: -3, unit: 'days' },
@@ -121,7 +121,7 @@ export const taskTools: TaskTool[] = [
     schema: obj({
       start: { ...short, references: true, from: 'instant' },
       amount: { type: 'integer', minimum: -36500, maximum: 36500 },
-      unit: { type: 'string', enum: ['days', 'hours', 'minutes'] },
+      unit: { type: 'string', enum: ['days', 'weeks', 'months', 'years', 'hours', 'minutes'] },
     }),
   },
   {
@@ -569,6 +569,18 @@ function makeFile(args: Record<string, Json>): ToolResult {
     artifact: { name: `${name}.${extension}`, mime, content },
   };
 }
+// Calendar months at the date's own UTC offset. January 31 plus one month is the end of February.
+function addMonths(date: Date, months: number, written: string): Date {
+  const [, sign, hours, minutes] = written.match(/([+-])(\d{2}):(\d{2})$/) || [];
+  const offset = (sign === '-' ? -1 : 1) * (Number(hours || 0) * 60 + Number(minutes || 0)) * 60000;
+  const local = new Date(+date + offset);
+  const day = local.getUTCDate();
+  local.setUTCDate(1);
+  local.setUTCMonth(local.getUTCMonth() + months);
+  const last = new Date(Date.UTC(local.getUTCFullYear(), local.getUTCMonth() + 1, 0)).getUTCDate();
+  local.setUTCDate(Math.min(day, last));
+  return new Date(+local - offset);
+}
 export async function executeTaskTool(
   id: string,
   args: Record<string, Json>,
@@ -904,15 +916,22 @@ export async function executeTaskTool(
     );
   }
   if (id === 'date.calculate') {
-    const start = args.start as string,
-      date = parseInstant(start, true);
-    const multiplier = { days: 86400000, hours: 3600000, minutes: 60000 }[args.unit as string]!;
-    const output = new Date(+date + (args.amount as number) * multiplier).toISOString();
-    const value = start.length === 10 && args.unit === 'days' ? output.slice(0, 10) : output;
-    return result('date_math', `**${value}**. Added ${args.amount} ${args.unit} as elapsed time.`, {
-      value,
-      instant: output,
-    });
+    const start = args.start as string;
+    const amount = args.amount as number;
+    const unit = args.unit as string;
+    const date = parseInstant(start, true);
+    const months = { months: 1, years: 12 }[unit];
+    const elapsed = { weeks: 604800000, days: 86400000, hours: 3600000, minutes: 60000 }[unit]!;
+    const output = (
+      months ? addMonths(date, amount * months, start) : new Date(+date + amount * elapsed)
+    ).toISOString();
+    const wholeDays = start.length === 10 && unit !== 'hours' && unit !== 'minutes';
+    const value = wholeDays ? output.slice(0, 10) : output;
+    return result(
+      'date_math',
+      `**${value}**. Added ${amount} ${unit}${months ? ' by the calendar' : ' as elapsed time'}.`,
+      { value, instant: output },
+    );
   }
   if (id === 'date.convert') {
     const date = parseInstant(args.instant as string);

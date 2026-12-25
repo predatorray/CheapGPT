@@ -247,6 +247,12 @@ export const scenarios: Scenario[] = [
     check: (o) => [file(o, '.csv', /"8"[\s\S]*"12"[\s\S]*"150"/), file(o, '.csv', /^(?!.*Pens)/s)],
   },
   {
+    id: 'add-months',
+    set: 'tasks',
+    messages: ['What date is 3 months after 2026-11-30?'],
+    check: (o) => [needs(o, 'date.calculate'), says(o, /2027-02-28|Feb\w* 28/)],
+  },
+  {
     id: 'top-totals',
     set: 'tasks',
     messages: ['Total Amount per Team, highest total first, then export as CSV'],

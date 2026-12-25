@@ -434,7 +434,7 @@ describe('structured chaining', () => {
       .mocked(outcome.session.prompt)
       .mock.calls.map(([input]) => String(input))
       .find((input) => input.startsWith('That did not work'))!;
-    expect(repair).toContain('must use 7 from this step');
+    expect(repair).toContain('does not use 7 from this step');
     expect(outcome.snapshot.steps.map((step) => step.status)).toEqual(['done', 'done']);
   });
   it('runs a repeated call once and enforces the call budget', async () => {
@@ -2101,5 +2101,75 @@ describe('attachments, repairs and evidence', () => {
     );
     expect(outcome.snapshot.status, outcome.snapshot.note).toBe('complete');
     expect(outcome.snapshot.steps[0].result?.artifact?.content).toContain(csv.table!.columns[0]);
+  });
+  it('accepts a formula the model stands by after a question about it', async () => {
+    const same = { expression: '4*5' };
+    const outcome = await task('Work out the area of room 2, which is 4 by 5', [
+      {
+        action: 'plan',
+        steps: [{ do: 'the area of room 2, which is 4 by 5', tool: 'calculator.evaluate' }],
+      },
+      { action: 'call', tool: 'calculator.evaluate', args: same },
+      { action: 'retry', tool: 'calculator.evaluate', args: same },
+    ]);
+    expect(outcome.snapshot.status, outcome.snapshot.note).toBe('complete');
+    expect(outcome.snapshot.steps[0].result?.data).toMatchObject({ value: 20 });
+  });
+  it('lets the answer to a question complete a command that needs permission', async () => {
+    const onRename = vi.fn();
+    const pending = {
+      id: 'a',
+      role: 'assistant',
+      content: 'What should the title be?',
+      task: { goal: 'Rename this chat', status: 'clarify', steps: [] },
+    } as unknown as Message;
+    const messages: Message[] = [{ id: 'u', role: 'user', content: 'Rename this chat' }, pending];
+    const rename = {
+      action: 'call',
+      tool: 'conversation.rename',
+      args: { title: 'Garden plans' },
+      purpose: 'Rename this chat to Garden plans',
+    };
+    const outcome = await task('Garden plans', [rename], { messages, onRename });
+    expect(outcome.snapshot.status, outcome.snapshot.note).toBe('complete');
+    expect(onRename).toHaveBeenCalledWith('Garden plans');
+  });
+  it('adds calendar months in code, at the offset of the date', async () => {
+    const add = async (start: string, amount: number, unit: string) => {
+      const env = { request: '', documents: [], signal: signal(), results: [] };
+      const added = await executeTaskTool(
+        'date.calculate',
+        { start, amount, unit },
+        env as unknown as Parameters<typeof executeTaskTool>[2],
+      );
+      return (added.data as { value: string }).value;
+    };
+    expect(await add('2027-01-31', 1, 'months')).toBe('2027-02-28');
+    expect(await add('2026-10-30', 3, 'months')).toBe('2027-01-30');
+    expect(await add('2028-02-29', -1, 'years')).toBe('2027-02-28');
+    expect(await add('2026-10-30', 2, 'weeks')).toBe('2026-11-13');
+    // March 1 in UTC, but still February 28 where it was written.
+    expect(await add('2027-02-28T20:00:00-08:00', 1, 'months')).toBe('2027-03-29T04:00:00.000Z');
+  });
+  it('still works in a browser that cannot enforce a response format', async () => {
+    const { base, session } = fakeModel([
+      { action: 'call', tool: 'calculator.evaluate', args: { expression: '6*7' } },
+    ]);
+    const answer = vi.mocked(session.prompt).getMockImplementation()!;
+    vi.mocked(session.prompt).mockImplementation(async (input, options) => {
+      if (options?.responseConstraint)
+        throw new DOMException('Unsupported schema', 'NotSupportedError');
+      return answer(input, options);
+    });
+    const outcome = await runTask({
+      goal: 'Calculate 6 times 7',
+      model: base,
+      documents: [],
+      messages: [],
+      signal: signal(),
+      onUpdate: () => {},
+    });
+    expect(outcome.snapshot.status, outcome.snapshot.note).toBe('complete');
+    expect(outcome.snapshot.steps[0].result?.data).toMatchObject({ value: 42 });
   });
 });
